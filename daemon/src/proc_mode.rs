@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use crate::apply_affinity::{proc_walk, task_tids, tid_comm};
+use crate::apply_affinity::{affinity_set, proc_walk, task_tids, tid_comm};
 use crate::cache::ProcCache;
 use crate::config::AppConfig;
 
@@ -13,6 +13,7 @@ pub struct ProcScanState {
     pub last_proc_total: i32,
     pub force_affinity: bool,
     pub last_full_scan: Instant,
+    seen_tids: HashSet<i32>,
 }
 
 impl ProcScanState {
@@ -25,22 +26,33 @@ impl ProcScanState {
             last_proc_total: 0,
             force_affinity: false,
             last_full_scan: Instant::now() - Duration::from_secs(3600),
+            seen_tids: HashSet::new(),
         }
     }
 }
 
 pub fn proc_scan(cfg: &AppConfig, state: &mut ProcScanState) -> usize {
-    // 先恢复旧条目再重建，删规则/asoul 后不残留旧绑定与 FIFO/nice
-    state.cache.clear_and_restore(&cfg.topo);
+    // v254 修 proc 模式不绑核: 原先每轮全量恢复全核再以哑回调
+    // 填充缓存, affinity_sync 又因 mask 未变跳过下发, 线程恒全核。
+    // 现扫描时真下发 affinity; 不再全量恢复重绑(每 30 秒全线程
+    // 迁移一遍致卡顿), 只恢复本轮消失的旧条目, 删规则/asoul
+    // 由 task_apply 当场恢复移除。
     state.last_full_scan = Instant::now();
+    state.seen_tids.clear();
+    let old_tids: Vec<i32> = state.cache.tasks.keys().copied().collect();
 
     let (count, current_proc_total) = proc_walk(
         cfg,
         |pid| state.scan_all_proc || state.tracked_pids.contains(&pid),
         |pid, pkg, has_thread_rules| {
-            proc_tasks(pid, pkg, has_thread_rules, cfg, &mut state.cache);
+            proc_tasks(pid, pkg, has_thread_rules, cfg, &mut state.cache, &mut state.seen_tids);
         },
     );
+    for tid in old_tids {
+        if !state.seen_tids.contains(&tid) {
+            state.cache.task_del_restore(tid, &cfg.topo);
+        }
+    }
 
     state.scan_all_proc = current_proc_total > state.last_proc_total;
     state.last_proc_total = current_proc_total;
@@ -99,17 +111,22 @@ fn proc_tasks(
     has_thread_rules: bool,
     cfg: &AppConfig,
     cache: &mut ProcCache,
+    seen_tids: &mut HashSet<i32>,
 ) -> bool {
     let Some(tids) = task_tids(pid) else { return false };
     let mut any_inserted = false;
     for tid in tids {
+        seen_tids.insert(tid);
         let thread_name = if has_thread_rules {
             tid_comm(tid).unwrap_or_default()
         } else {
             String::new()
         };
 
-        let inserted = cache.task_apply(tid, pid, pkg, &thread_name, cfg, |_, _, _| false);
+        let topo = &cfg.topo;
+        let inserted = cache.task_apply(tid, pid, pkg, &thread_name, cfg, |t, cpus, dir| {
+            affinity_set(t, cpus, dir, topo)
+        });
         any_inserted |= inserted;
     }
     any_inserted

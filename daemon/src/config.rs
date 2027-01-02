@@ -173,6 +173,23 @@ pub struct AppConfig {
     pub topo: CpuTopology,
 }
 
+impl AppConfig {
+    /// 空配置：初始配置损坏/不可读时守护照常启动（Web 可用、
+    /// 用户修好文件后热重载生效），不再直接退出致 8889 无响应
+    pub fn empty(topo: CpuTopology) -> Self {
+        Self {
+            rules: Vec::new(),
+            rules_by_pkg: HashMap::new(),
+            names: HashMap::new(),
+            pkgs: HashSet::new(),
+            has_thread_rules: HashSet::new(),
+            reserved_by_pkg: HashMap::new(),
+            all_reserved: Vec::new(),
+            topo,
+        }
+    }
+}
+
 pub static CURRENT_CONFIG: Mutex<Option<Arc<AppConfig>>> = Mutex::new(None);
 
 pub static PARSE_FAILS: AtomicUsize = AtomicUsize::new(0);

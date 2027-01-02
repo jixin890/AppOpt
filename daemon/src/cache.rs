@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::apply_affinity::affinity_set;
+use crate::apply_affinity::{affinity_set, tid_starttime, AffinityOutcome};
 use crate::config::{is_game_pkg, AppConfig, RuleMods, RUN_MODE_ASOUL};
 use std::sync::atomic::Ordering;
 use crate::cpuset::CpuSet;
@@ -16,6 +16,20 @@ pub struct TaskEntry {
     pub applied_nice: Option<i32>,
     pub applied_rt: Option<i32>,
     pub prio_checked: bool,
+    /// 线程启动时间（/proc/<tid>/stat field22）：tid 复用身份校验，
+    /// 不符说明原线程已死、tid 被新线程占用，不得对新线程恢复/绑核
+    pub starttime: Option<u64>,
+    /// 周期同步计数：每 10 轮强制回读优先级，纠正外部漂移
+    pub sync_ticks: u32,
+}
+
+/// 条目身份是否仍是同一线程。starttime 未记录（读不到）时放行旧逻辑；
+/// 记录过且当前读不到/不符 = 原线程已死或 tid 已复用。
+pub fn entry_identity_ok(tid: i32, entry: &TaskEntry) -> bool {
+    match entry.starttime {
+        None => true,
+        Some(st) => tid_starttime(tid) == Some(st),
+    }
 }
 
 /// 应用 nice/rt 修饰符。
@@ -70,8 +84,14 @@ fn apply_priority(entry: &mut TaskEntry, tid: i32, mods: &RuleMods) {
     entry.prio_checked = true;
 }
 
-/// 恢复单个条目到默认状态（全核 + nice 0 + SCHED_OTHER），删规则/asoul/改名时用
+/// 恢复单个条目到默认状态（全核 + nice 0 + SCHED_OTHER），删规则/asoul/改名时用。
+/// tid 已复用（starttime 不符）时绝不恢复：那会把新线程的
+/// affinity/nice/FIFO 误改成默认。
 pub fn restore_entry(tid: i32, entry: &mut TaskEntry, topo: &crate::cpuset::CpuTopology) {
+    if !entry_identity_ok(tid, entry) {
+        return;
+    }
+    entry.prio_checked = false;
     apply_priority(entry, tid, &RuleMods::default());
     affinity_set(tid, &topo.present_cpus, "", topo);
 }
@@ -126,14 +146,22 @@ impl ProcCache {
         apply_fn: F,
     ) -> bool
     where
-        F: FnOnce(i32, &CpuSet, &str) -> bool,
+        F: FnOnce(i32, &CpuSet, &str) -> AffinityOutcome,
     {
+        // tid 复用：旧条目身份不符说明原线程已死、tid 换了新线程，
+        // 旧条目直接丢弃（不恢复，避免误改新线程），按新线程处理
+        if self
+            .tasks
+            .get(&tid)
+            .is_some_and(|old| !entry_identity_ok(tid, old))
+        {
+            self.tasks.remove(&tid);
+        }
         // asoul 模式：游戏包只识别不绑定（日常线程原绑定不变）；
         // 此前已绑定的游戏线程恢复全核并移除条目
         if RUN_MODE_ASOUL.load(Ordering::Relaxed) && is_game_pkg(pkg, comm) {
             if let Some(mut old) = self.tasks.remove(&tid) {
-                apply_priority(&mut old, tid, &RuleMods::default());
-                affinity_set(tid, &cfg.topo.present_cpus, "", &cfg.topo);
+                restore_entry(tid, &mut old, &cfg.topo);
             }
             return false;
         }
@@ -156,14 +184,16 @@ impl ProcCache {
             self.task_del_restore(tid, &cfg.topo);
         }
 
-        // 已在目标 mask 不重绑（affinity_set 内亦有 getaffinity 短路）
+        // 已在目标 mask 不重绑（affinity_set 内亦有 getaffinity 短路）；
+        // 外部漂移由周期 affinity_sync 回读纠正，不靠事件路径
         let unchanged = self
             .tasks
             .get(&tid)
             .is_some_and(|old| old.cpus == result.cpus && old.cpuset_dir == result.cpuset_dir);
+        let mut outcome = AffinityOutcome::Applied;
         if !unchanged {
-            let dead = apply_fn(tid, &result.cpus, &result.cpuset_dir);
-            if dead {
+            outcome = apply_fn(tid, &result.cpus, &result.cpuset_dir);
+            if outcome == AffinityOutcome::Dead {
                 self.tasks.remove(&tid);
                 return false;
             }
@@ -173,19 +203,28 @@ impl ProcCache {
             pid,
             pkg: pkg.to_string(),
             thread: thread_name.to_string(),
-            cpus: result.cpus,
-            cpuset_dir: result.cpuset_dir.clone(),
+            cpus: CpuSet::new(),
+            cpuset_dir: String::new(),
             is_thread_rule: result.is_thread_rule,
             applied_nice: None,
             applied_rt: None,
             prio_checked: false,
+            starttime: tid_starttime(tid),
+            sync_ticks: 0,
         });
         entry.pid = pid;
         entry.pkg = pkg.to_string();
         entry.thread = thread_name.to_string();
-        entry.cpus = result.cpus;
-        entry.cpuset_dir = result.cpuset_dir;
+        if outcome == AffinityOutcome::Applied {
+            entry.cpus = result.cpus;
+            entry.cpuset_dir = result.cpuset_dir;
+        }
+        // Failed：保留旧 mask（新条目为空集），周期同步/下轮扫描
+        // 因 mask 不符自动重试，绝不假报已应用
         entry.is_thread_rule = result.is_thread_rule;
+        if entry.starttime.is_none() {
+            entry.starttime = tid_starttime(tid);
+        }
         apply_priority(&mut entry, tid, &result.mods);
         self.tasks.insert(tid, entry);
         true
@@ -205,29 +244,42 @@ impl ProcCache {
         let mut dead_tids = Vec::new();
         for tid in tids {
             let Some(entry) = self.tasks.get(&tid) else { continue };
+            // tid 复用：原线程已死，不对新线程绑核/恢复，清条目
+            if !entry_identity_ok(tid, entry) {
+                dead_tids.push(tid);
+                continue;
+            }
             let (_pid, pkg, thread) = (entry.pid, entry.pkg.clone(), entry.thread.clone());
             if RUN_MODE_ASOUL.load(Ordering::Relaxed) && is_game_pkg(&pkg, &thread) {
                 if let Some(mut old) = self.tasks.remove(&tid) {
-                    apply_priority(&mut old, tid, &RuleMods::default());
-                    affinity_set(tid, &topo.present_cpus, "", topo);
+                    restore_entry(tid, &mut old, topo);
                 }
                 continue;
             }
             match thread_affinity(&pkg, &thread, tid, cfg) {
                 Some(result) => {
-                    let entry = self.tasks.get_mut(&tid).unwrap();
-                    if entry.cpus != result.cpus || entry.cpuset_dir != result.cpuset_dir {
-                        if affinity_set(tid, &result.cpus, &result.cpuset_dir, topo) {
+                    // 每轮都走 affinity_set：mask 已符合时内部只做
+                    // 一次 getaffinity 回读短路（无 /proc 读取），
+                    // 外部漂移（系统/其它模块改了 affinity）当场
+                    // 纠正；Failed 保留旧 mask 下轮重试，Dead 清理
+                    match affinity_set(tid, &result.cpus, &result.cpuset_dir, topo) {
+                        AffinityOutcome::Dead => {
                             dead_tids.push(tid);
                             continue;
                         }
-                        entry.cpus = result.cpus;
-                        entry.cpuset_dir = result.cpuset_dir;
+                        AffinityOutcome::Applied => {
+                            let entry = self.tasks.get_mut(&tid).unwrap();
+                            entry.cpus = result.cpus;
+                            entry.cpuset_dir = result.cpuset_dir;
+                        }
+                        AffinityOutcome::Failed => {}
                     }
-                    // mask 未变不再调用 affinity_set 做存活探测：
-                    // 每轮对全部线程 getaffinity+读 /proc 是掉帧来源，
-                    // 死亡线程由 eBPF EXIT / proc 全扫清理
                     let entry = self.tasks.get_mut(&tid).unwrap();
+                    entry.sync_ticks = entry.sync_ticks.wrapping_add(1);
+                    if entry.sync_ticks % 10 == 0 {
+                        // 周期回读优先级，纠正外部 nice/FIFO 漂移
+                        entry.prio_checked = false;
+                    }
                     apply_priority(entry, tid, &result.mods);
                 }
                 None => {

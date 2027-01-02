@@ -8,7 +8,12 @@ use std::thread;
 use aya::maps::{Array as AyaArray, HashMap as AyaHashMap};
 use aya::{programs::TracePoint as AyaTracePoint, Ebpf, EbpfLoader, Pod};
 
-use crate::apply_affinity::{affinity_set, proc_walk, task_tids, tid_comm};
+use crate::apply_affinity::{affinity_set, proc_walk, task_tids, tid_comm, AffinityOutcome};
+
+/// RingBuf/通道满丢弃的事件数：主循环发现增长即安排增量重扫兜底，
+/// 漏掉的 FORK/RENAME 不再永久漏绑
+pub static EBPF_DROPPED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 use crate::cache::ProcCache;
 use crate::config::{AppConfig, CURRENT_CONFIG};
 use crate::cpuset::CpuSet;
@@ -429,9 +434,12 @@ fn ebpf_reader(
             if bytes.len() >= std::mem::size_of::<EbpfProcEvent>() {
                 let event: EbpfProcEvent =
                     unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const EbpfProcEvent) };
-                // 有界通道满时丢弃事件（周期全量/affinity_sync 兜底），不无限积压
+                // 有界通道满时丢弃事件并计数，主循环增量重扫兜底，不无限积压
                 match tx.try_send(event) {
-                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        EBPF_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Err(mpsc::TrySendError::Disconnected(_)) => {
                         unsafe { libc::close(epfd) };
                         return;
@@ -467,19 +475,21 @@ fn applied_clear(bpf: &mut Ebpf) {
     }
 }
 
-/// 应用亲和性并写 APPLIED_MAP，返回 true 表示 tid 已退出
+/// 应用亲和性并维护 APPLIED_MAP：只有真 Applied 才写占位，
+/// Failed 清占位待周期重试，Dead 清占位删条目
 fn affinity_apply(
     tid: i32,
     cpus: &CpuSet,
     cpuset_dir: &str,
     cfg: &AppConfig,
     bpf: &mut Ebpf,
-) -> bool {
-    let dead = affinity_set(tid, cpus, cpuset_dir, &cfg.topo);
-    if !dead {
-        applied_set(bpf, tid, cpus);
+) -> AffinityOutcome {
+    let outcome = affinity_set(tid, cpus, cpuset_dir, &cfg.topo);
+    match outcome {
+        AffinityOutcome::Applied => applied_set(bpf, tid, cpus),
+        AffinityOutcome::Failed | AffinityOutcome::Dead => applied_del(bpf, tid),
     }
-    dead
+    outcome
 }
 
 /// 事件派发，按 event_type 增量处理 FORK/RENAME/EXEC/EXIT
@@ -562,4 +572,32 @@ pub fn full_scan(cfg: &AppConfig, state: &mut EbpfState) {
             });
         }
     });
+}
+
+/// 增量重扫兜底（漏事件/周期）：扫描命中进程全部线程走
+/// task_apply（已绑不变零下发），消失的旧条目身份校验后恢复
+/// 移除。与 full_scan 不同，不先全量恢复，避免周期迁移卡顿。
+pub fn rescan(cfg: &AppConfig, state: &mut EbpfState) {
+    let old_tids: Vec<i32> = state.cache.tasks.keys().copied().collect();
+    let mut seen: HashSet<i32> = HashSet::new();
+    proc_walk(cfg, |_| true, |pid, pkg, has_thread_rules| {
+        let Some(tids) = task_tids(pid) else { return };
+        for tid in tids {
+            seen.insert(tid);
+            let t_name = if has_thread_rules {
+                tid_comm(tid).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            state.cache.task_apply(tid, pid, pkg, &t_name, cfg, |tid, cpus, cpuset_dir| {
+                affinity_apply(tid, cpus, cpuset_dir, cfg, &mut state.bpf)
+            });
+        }
+    });
+    for tid in old_tids {
+        if !seen.contains(&tid) {
+            state.cache.task_del_restore(tid, &cfg.topo);
+            applied_del(&mut state.bpf, tid);
+        }
+    }
 }

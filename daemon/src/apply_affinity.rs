@@ -35,6 +35,14 @@ pub(crate) fn read_cmdline(pid: i32) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// 线程启动时间（/proc/<tid>/stat field22），tid 复用身份校验用
+pub(crate) fn tid_starttime(tid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", tid)).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    // rest[0]=state(field3)，starttime=field22 -> 下标 19
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
 pub(crate) fn tid_comm(tid: i32) -> Option<String> {
     let mut buf = [0u8; MAX_THREAD_LEN];
     let bytes = read_proc_file(tid, "comm", &mut buf)?;
@@ -167,7 +175,15 @@ fn root_superset(cpus: &CpuSet) -> bool {
     root.count() > 0 && cpus.subtract(root).count() == 0
 }
 
-/// 对单线程应用亲和性，返回 true 表示 ESRCH 线程已退出
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AffinityOutcome {
+    Applied,
+    Dead,
+    Failed,
+}
+
+/// 对单线程应用亲和性。Failed 不得记为已应用，调用方须保留旧
+/// mask 并在周期同步重试；Dead 才清理条目。
 /// 移组顺序（cpuset 全修）：内核 attach 校验要求线程当前 affinity
 /// 与目标组 cpus 有交集，affinity 已被收窄到目标外时
 /// 直接写 tasks 恒 EINVAL——旧实现只移组后设 affinity，
@@ -180,10 +196,10 @@ pub fn affinity_set(
     cpus: &CpuSet,
     cpuset_dir: &str,
     topo: &CpuTopology,
-) -> bool {
+) -> AffinityOutcome {
     let cur_aff = CpuSet::get_affinity(tid);
     if cur_aff.is_none() && !std::path::Path::new(&format!("/proc/{}", tid)).exists() {
-        return true;
+        return AffinityOutcome::Dead;
     }
     let mask_ok = cur_aff.is_some_and(|curr| curr == *cpus);
     if mask_ok {
@@ -192,10 +208,11 @@ pub fn affinity_set(
         // 应用打开时几十线程逐个走全套是卡顿来源；
         // 组被系统改窄时 affinity 会被钳制，下轮 mask 不符
         // 自然走完整逃逸路径
-        return false;
+        return AffinityOutcome::Applied;
     }
     if is_kernel_thread(tid) {
-        return false;
+        // 内核线程有意跳过，不当失败无限重试
+        return AffinityOutcome::Applied;
     }
     let mut moved = false;
     let mut move_err: Option<std::io::Error> = None;
@@ -267,7 +284,7 @@ pub fn affinity_set(
                 Ok(false)
             })();
             match seq {
-                Err(()) => return true,
+                Err(()) => return AffinityOutcome::Dead,
                 Ok(true) => {
                     moved = true;
                     move_breaker::on_success(cpuset_dir);
@@ -317,12 +334,14 @@ pub fn affinity_set(
     if need_aff {
         if let Err(e) = cpus.set_affinity(tid) {
             if e.raw_os_error() == Some(libc::ESRCH) {
-                return true;
+                return AffinityOutcome::Dead;
             }
-            if !moved && root_superset(cpus) {
+            if root_superset(cpus) {
                 let _ = move_to_tasks("/dev/cpuset/tasks", tid);
-                if cpus.set_affinity(tid).is_ok() {
-                    return false;
+                if cpus.set_affinity(tid).is_ok()
+                    && CpuSet::get_affinity(tid).is_some_and(|curr| curr == *cpus)
+                {
+                    return AffinityOutcome::Applied;
                 }
             }
             let n = cpuset_fail_log_due();
@@ -332,18 +351,26 @@ pub fn affinity_set(
                     tid, e, n
                 );
             }
-            return false;
+            return AffinityOutcome::Failed;
         }
-        if !moved
-            && CpuSet::get_affinity(tid).is_some_and(|curr| curr != *cpus)
+        if CpuSet::get_affinity(tid).is_some_and(|curr| curr != *cpus)
             && root_superset(cpus)
         {
-            // 设成功但被组钳制截断：逃逸根组重设，绑核才真生效
+            // 设成功但被组钳制截断（已移组也一样）：逃逸根组
+            // 重设，绑核才真生效；回读仍不等记 Failed 待重试
             let _ = move_to_tasks("/dev/cpuset/tasks", tid);
             let _ = cpus.set_affinity(tid);
         }
     }
-    false
+    let _ = moved;
+    match CpuSet::get_affinity(tid) {
+        Some(curr) if curr == *cpus => AffinityOutcome::Applied,
+        Some(_) => AffinityOutcome::Failed,
+        None if !std::path::Path::new(&format!("/proc/{}", tid)).exists() => {
+            AffinityOutcome::Dead
+        }
+        None => AffinityOutcome::Failed,
+    }
 }
 
 /// 遍历 /proc 匹配目标进程，返回 匹配数与总进程数

@@ -47,7 +47,13 @@ fn control(args: &[&str], timeout_s: u64) -> (bool, String) {
         Err(e) => return (false, format!("control.sh 启动失败: {}", e)),
     };
     let pgid = child.id() as i32;
-    fn drain<R: Read + Send + 'static>(mut r: R) -> std::thread::JoinHandle<Vec<u8>> {
+    // drain 线程经 channel 回传：子进程退出但孙进程占着管道时
+    // join 会无限堵死（超时只管子进程等待），收取必须限时，
+    // 超时丢弃该路输出、线程随管道关闭自行结束
+    fn drain<R: Read + Send + 'static>(
+        mut r: R,
+    ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
@@ -61,11 +67,12 @@ fn control(args: &[&str], timeout_s: u64) -> (bool, String) {
                     }
                 }
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     }
-    let out_h = child.stdout.take().map(drain);
-    let err_h = child.stderr.take().map(drain);
+    let out_rx = child.stdout.take().map(drain);
+    let err_rx = child.stderr.take().map(drain);
     let deadline = Instant::now() + Duration::from_secs(timeout_s);
     let status = loop {
         match child.try_wait() {
@@ -75,8 +82,6 @@ fn control(args: &[&str], timeout_s: u64) -> (bool, String) {
                     unsafe { libc::kill(-pgid, libc::SIGKILL) };
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(h) = out_h { let _ = h.join(); }
-                    if let Some(h) = err_h { let _ = h.join(); }
                     return (false, "control.sh 执行超时".into());
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -84,12 +89,15 @@ fn control(args: &[&str], timeout_s: u64) -> (bool, String) {
             Err(e) => return (false, format!("control.sh 等待失败: {}", e)),
         }
     };
+    // 收取总限时 2 秒：正常管道随子进程退出即 EOF 秒回，
+    // 孙进程占管道时不堵 Web 请求线程
+    let collect_deadline = Instant::now() + Duration::from_secs(2);
     let mut s = String::new();
-    if let Some(h) = out_h {
-        if let Ok(b) = h.join() { s.push_str(&String::from_utf8_lossy(&b)); }
-    }
-    if let Some(h) = err_h {
-        if let Ok(b) = h.join() { s.push_str(&String::from_utf8_lossy(&b)); }
+    for rx in [out_rx, err_rx].into_iter().flatten() {
+        let wait = collect_deadline.saturating_duration_since(Instant::now());
+        if let Ok(b) = rx.recv_timeout(wait) {
+            s.push_str(&String::from_utf8_lossy(&b));
+        }
     }
     (status.success(), s)
 }
@@ -281,6 +289,12 @@ pub fn apply_saved_guards() {
     std::thread::sleep(Duration::from_secs(5));
     if KSUD_GUARD.load(Ordering::Relaxed) {
         log_apply("ksud", feature_set("ksud", true));
+    }
+    // irqbalance 服务可能在开机 apply 之后才启动并重新均衡中断，
+    // 延迟再 apply 一次（幂等）确保停服务+pin 真生效
+    std::thread::sleep(Duration::from_secs(25));
+    if IRQ_GUARD.load(Ordering::Relaxed) {
+        log_apply("irqbalance(boot-recheck)", feature_set("irqbalance", true));
     }
 }
 

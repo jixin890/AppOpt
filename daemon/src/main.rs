@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use crate::config::{config_loader, init_inotify, load_config, resolve_config_path, CHECK_INTERVAL, CONFIG_FILE, CURRENT_CONFIG};
 use crate::cpuset::{init_cpu_topo, set_base_cpuset, valid_cpuset_name};
 use crate::ebpf_mode::{
-    affinity_check, full_scan, event_dispatch, comm_map_init,
-    ebpf_init, EbpfState,
+    affinity_check, full_scan, rescan, event_dispatch, comm_map_init,
+    ebpf_init, EbpfState, EBPF_DROPPED,
 };
 use crate::proc_mode::{cache_sync, ProcScanState};
 use crate::web::{
@@ -161,6 +161,40 @@ fn main() {
         i += 1;
     }
 
+    // 守护单实例锁：flock 独占 runtime/daemon.lock，第二个实例
+    // 直接退出不抢 8889/绑核（脚本侧锁只串行化启动决策，手动
+    // 拉起/看护竞态仍可能双守护）。锁 fd 故意泄漏保活全程，
+    // 进程退出内核自动释放，无残留死锁。文件系统不支持 flock
+    // 时只警告继续，不因锁机制本身起不来。
+    {
+        use std::os::unix::io::AsRawFd;
+        let _ = fs::create_dir_all("./runtime");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open("./runtime/daemon.lock")
+        {
+            Ok(lock_file) => {
+                let rc = unsafe {
+                    libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                        eprintln!("错误: 已有 AppOpt 守护在运行（单实例锁被占用），本实例退出");
+                        process::exit(1);
+                    }
+                    eprintln!("警告: 单实例锁 flock 失败 ({})，继续启动", err);
+                }
+                std::mem::forget(lock_file);
+            }
+            Err(e) => {
+                eprintln!("警告: 单实例锁文件打开失败 ({})，继续启动", e);
+            }
+        }
+    }
+
     // 应用设置持久化于 AppOpt.json，命令行参数优先覆盖
     let st = settings_load(SETTINGS_FILE);
     // config_file 限制在模块目录内：命令行/设置指向目录外一律拒绝启动并说明
@@ -205,11 +239,17 @@ fn main() {
     thread::spawn(crate::feature::apply_saved_guards);
 
     let mut tmp_mtime: i64 = -1;
+    // 配置损坏/不可读不退出：以空配置启动，Web 照常可用，
+    // 用户修好 applist.conf 后 inotify 热重载自动生效。
+    // 旧版直接 exit，守护未运行、8889 无响应且无从修复。
     let initial_config = match load_config(&config_file, &topo, &mut tmp_mtime) {
         Some(cfg) => cfg,
         None => {
-            eprintln!("初始配置加载失败");
-            process::exit(1);
+            eprintln!(
+                "警告: 初始配置加载失败（{} 损坏或不可读），以空配置启动，修复后自动热重载",
+                config_file
+            );
+            crate::config::AppConfig::empty(topo.clone())
         }
     };
 
@@ -234,6 +274,9 @@ fn main() {
 
     let mut proc_state: Option<ProcScanState> = None;
     let mut affinity_deadline = Instant::now();
+    // eBPF 漏事件兜底：周期增量重扫 + 丢事件计数增长时提前重扫
+    let mut ebpf_rescan_deadline = Instant::now();
+    let mut ebpf_dropped_seen: u64 = 0;
     let prog_start = Instant::now();
     let mut web_stats_deadline = Instant::now();
     // 预支 60 秒使首次重试立即到期
@@ -363,6 +406,21 @@ fn main() {
             if affinity_deadline.elapsed() >= Duration::from_secs(1) {
                 affinity_check(es, &cfg);
                 affinity_deadline = Instant::now();
+            }
+            // 漏事件兜底：每 60 秒增量重扫；RingBuf/通道丢过
+            // 事件则 5 秒内提前重扫，漏掉的新进程/改名不永久漏绑
+            let dropped = EBPF_DROPPED.load(Ordering::Relaxed);
+            if dropped != ebpf_dropped_seen {
+                ebpf_dropped_seen = dropped;
+                if ebpf_rescan_deadline.elapsed() < Duration::from_secs(55) {
+                    ebpf_rescan_deadline = Instant::now()
+                        .checked_sub(Duration::from_secs(55))
+                        .unwrap_or_else(Instant::now);
+                }
+            }
+            if ebpf_rescan_deadline.elapsed() >= Duration::from_secs(60) {
+                ebpf_rescan_deadline = Instant::now();
+                rescan(&cfg, es);
             }
         } else {
             let cache = proc_state.get_or_insert_with(ProcScanState::new);

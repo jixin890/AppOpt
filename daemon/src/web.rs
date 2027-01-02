@@ -287,10 +287,25 @@ fn request_read(reader: &mut BufReader<TcpStream>) -> Option<Request> {
         return None;
     }
 
+    // 请求体慢滴防护：与请求头共用整体截止，逐块读并把 socket
+    // 超时收紧到剩余时间。旧版 read_exact 每块重置 5 秒超时，
+    // 1 字节/4 秒滴满 16KB 能占连接线程十几小时。
+    let body_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut body = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact(&mut body).ok()?;
+    let mut filled = 0usize;
+    while filled < len {
+        let remain = body_deadline.saturating_duration_since(std::time::Instant::now());
+        if remain.is_zero() {
+            return None;
+        }
+        let _ = reader.get_ref().set_read_timeout(Some(remain));
+        match reader.read(&mut body[filled..]) {
+            Ok(0) => return None,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
     }
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
     let keep_alive = if version == "HTTP/1.0" {
         conn.contains("keep-alive")
     } else {
@@ -406,11 +421,11 @@ fn dispatch(out: &mut TcpStream, req: &Request) -> bool {
 
 /// 进程/功能开关（oiface/Joyose/irqbalance/ksud），token 鉴权已在 dispatch 统一拦截
 fn feature_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let Some(v) = body_obj(req) else {
+        return err_json(400, "请求体不是合法 JSON 对象");
     };
-    let (Some(name), Some(on)) = (v["name"].as_str(), v["on"].as_bool()) else {
-        return err_json(400, "缺少 name 或 on 字段");
+    let (Ok(Some(name)), Ok(Some(on))) = (field_str(&v, "name"), field_bool(&v, "on")) else {
+        return err_json(400, "缺少 name/on 字段或类型不对");
     };
     match crate::feature::feature_set(name, on) {
         Ok(()) => {
@@ -426,11 +441,28 @@ fn feature_api(req: &Request) -> (u16, String) {
 
 /// 清理云控（仅欧加系，品牌门控在 feature 层）
 fn cloud_clean_api(req: &Request) -> (u16, String) {
-    let v = serde_json::from_slice::<serde_json::Value>(&req.body).unwrap_or(json!({}));
-    let only = v["only"].as_str().filter(|s| matches!(*s, "cosa" | "games"));
+    // 空体视为 {}；非空必须是合法 JSON 对象，错类型不假报
+    let v = if req.body.is_empty() {
+        json!({})
+    } else {
+        let Some(v) = body_obj(req) else {
+            return err_json(400, "请求体不是合法 JSON 对象");
+        };
+        v
+    };
+    let (Ok(include_cosa), Ok(include_games), Ok(only)) = (
+        field_bool(&v, "include_cosa"),
+        field_bool(&v, "include_games"),
+        field_str(&v, "only"),
+    ) else {
+        return err_json(400, "字段类型不对");
+    };
+    if only.is_some_and(|s| !matches!(s, "cosa" | "games")) {
+        return err_json(400, "未知清理目标");
+    }
     match crate::feature::cloud_clean(
-        v["include_cosa"].as_bool().unwrap_or(false),
-        v["include_games"].as_bool().unwrap_or(false),
+        include_cosa.unwrap_or(false),
+        include_games.unwrap_or(false),
         only,
     ) {
         Ok(r) => (200, r.to_string()),
@@ -440,6 +472,35 @@ fn cloud_clean_api(req: &Request) -> (u16, String) {
 
 fn err_json(code: u16, msg: &str) -> (u16, String) {
     (code, json!({ "ok": false, "err": msg }).to_string())
+}
+
+/// JSON 类型严格校验：字段出现但类型不对必须 400，旧版 as_str/
+/// as_bool/as_u64 取不到就当没传，错类型请求假报 ok 且不生效。
+/// 返回 Err(()) 表示类型非法；Ok(None) 表示字段缺失。
+fn field_str<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, ()> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(()),
+    }
+}
+fn field_bool(v: &Value, key: &str) -> Result<Option<bool>, ()> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(()),
+    }
+}
+fn field_u64(v: &Value, key: &str) -> Result<Option<u64>, ()> {
+    match v.get(key) {
+        None => Ok(None),
+        Some(x) => x.as_u64().map(Some).ok_or(()),
+    }
+}
+/// 请求体必须是 JSON 对象（数组/字符串/数字一律 400）
+fn body_obj(req: &Request) -> Option<Value> {
+    let v = serde_json::from_slice::<Value>(&req.body).ok()?;
+    v.is_object().then_some(v)
 }
 
 fn current_cfg() -> Option<std::sync::Arc<crate::config::AppConfig>> {
@@ -555,18 +616,21 @@ fn pkg_shape_ok(pkg: &str) -> bool {
 }
 
 fn rule_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let Some(v) = body_obj(req) else {
+        return err_json(400, "请求体不是合法 JSON 对象");
     };
-    let (Some(pkg), Some(cpus)) = (
-        v["pkg"].as_str().map(str::trim),
-        v["cpus"].as_str().map(str::trim),
+    let (Ok(Some(pkg)), Ok(Some(cpus)), Ok(thread), Ok(app_name)) = (
+        field_str(&v, "pkg"),
+        field_str(&v, "cpus"),
+        field_str(&v, "thread"),
+        field_str(&v, "name"),
     ) else {
-        return err_json(400, "缺少 pkg 或 cpus 字段");
+        return err_json(400, "缺少 pkg/cpus 字段或类型不对");
     };
-    let thread = v["thread"].as_str().map(str::trim).unwrap_or("");
+    let (pkg, cpus) = (pkg.trim(), cpus.trim());
+    let thread = thread.map(str::trim).unwrap_or("");
     // 应用名可选：缺省不动旧注释，传空串清除，传值写入行尾 `# 应用名`
-    let app_name = v.get("name").and_then(|n| n.as_str()).map(str::trim);
+    let app_name = app_name.map(str::trim);
     if app_name.is_some_and(|n| {
         n.len() > 64 || n.contains('#') || n.bytes().any(|b| b < 0x20 || b == 0x7f)
     }) {
@@ -603,19 +667,24 @@ fn rule_api(req: &Request) -> (u16, String) {
 }
 
 fn rule_del_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let Some(v) = body_obj(req) else {
+        return err_json(400, "请求体不是合法 JSON 对象");
     };
-    let Some(pkg) = v["pkg"].as_str().map(str::trim) else {
-        return err_json(400, "缺少 pkg 字段");
+    let (Ok(Some(pkg)), Ok(thread), Ok(all)) = (
+        field_str(&v, "pkg"),
+        field_str(&v, "thread"),
+        field_bool(&v, "all"),
+    ) else {
+        return err_json(400, "缺少 pkg 字段或类型不对");
     };
-    let thread = v["thread"].as_str().map(str::trim).unwrap_or("");
+    let pkg = pkg.trim();
+    let thread = thread.map(str::trim).unwrap_or("");
     if !token_ok(pkg, MAX_PKG_LEN) || (!thread.is_empty() && !thread_ok(thread)) {
         return err_json(400, "名称含有非法字符");
     }
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    let result = if v["all"].as_bool().unwrap_or(false) {
+    let result = if all.unwrap_or(false) {
         rule_delete_pkg(&file, pkg)
     } else {
         rule_delete(&file, pkg, thread)
@@ -636,14 +705,13 @@ fn rule_del_api(req: &Request) -> (u16, String) {
 }
 
 fn rule_rename_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let Some(v) = body_obj(req) else {
+        return err_json(400, "请求体不是合法 JSON 对象");
     };
-    let (Some(old), Some(new)) =
-        (v["old"].as_str().map(str::trim), v["new"].as_str().map(str::trim))
-    else {
-        return err_json(400, "缺少 old 或 new 字段");
+    let (Ok(Some(old)), Ok(Some(new))) = (field_str(&v, "old"), field_str(&v, "new")) else {
+        return err_json(400, "缺少 old/new 字段或类型不对");
     };
+    let (old, new) = (old.trim(), new.trim());
     if !token_ok(old, MAX_PKG_LEN) || !token_ok(new, MAX_PKG_LEN) {
         return err_json(400, "名称含有非法字符");
     }
@@ -672,14 +740,17 @@ fn rule_rename_api(req: &Request) -> (u16, String) {
 
 /// 输入建议
 fn suggest_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let Some(v) = body_obj(req) else {
+        return err_json(400, "请求体不是合法 JSON 对象");
     };
-    let q = v["q"].as_str().map(str::trim).unwrap_or("");
+    let (Ok(q), Ok(pkg)) = (field_str(&v, "q"), field_str(&v, "pkg")) else {
+        return err_json(400, "字段类型不对");
+    };
+    let q = q.map(str::trim).unwrap_or("");
     if q.len() > 64 {
         return err_json(400, "q 过长");
     }
-    let list: Vec<String> = match v["pkg"].as_str().map(str::trim).filter(|p| !p.is_empty()) {
+    let list: Vec<String> = match pkg.map(str::trim).filter(|p| !p.is_empty()) {
         None => suggest_pkgs(q).into_iter().map(|(n, _)| n).collect(),
         Some(pkg) => {
             if !token_ok(pkg, MAX_PKG_LEN) {
@@ -777,14 +848,18 @@ fn config_json() -> String {
 }
 
 fn config_set_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let Some(v) = body_obj(req) else {
+        return err_json(400, "请求体不是合法 JSON 对象");
     };
-    let mode = v["mode"].as_u64();
-    let run_mode = v["run_mode"].as_str();
-    let interval = v["interval"].as_u64();
-    let name = v["cpuset_name"].as_str();
-    let path = v["config_file"].as_str();
+    let (Ok(mode), Ok(run_mode), Ok(interval), Ok(name), Ok(path)) = (
+        field_u64(&v, "mode"),
+        field_str(&v, "run_mode"),
+        field_u64(&v, "interval"),
+        field_str(&v, "cpuset_name"),
+        field_str(&v, "config_file"),
+    ) else {
+        return err_json(400, "字段类型不对");
+    };
     // 先完整校验全部字段，任一非法不产生副作用
     if run_mode.is_some_and(|m| !matches!(m, "default" | "asoul" | "daily")) {
         return err_json(400, "无效的运行模式");
