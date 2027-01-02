@@ -1,9 +1,10 @@
 #!/system/bin/sh
-# service.sh - 开机启动入口（v253 脚本侧小坑修复）
+# service.sh - 开机启动入口（v254 修守护未运行）
 # 1. 模块目录有 disable 文件时不启动，并停掉已运行的守护
 # 2. mkdir 原子锁串行化启动决策 + pid 文件 + /proc 身份扫描，防双守护
 # 3. 守护输出落盘 AppOpt.log：重启后自动清理一遍，
-#    另有轻量守护定期检查：超限原地保留尾部截断，每日定期清理日志
+#    另有轻量看护定期检查：超限原地保留尾部截断，每日定期清理日志，
+#    守护死了自动拉起（退避防崩溃循环）
 # 注：原版末尾把 core_ctl/min_cpus 拉满到 max_cpus 的整段已删除，
 #     不再改动系统 CPU 热插拔下限。
 export PATH="${PATH}:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin"
@@ -57,9 +58,6 @@ lock_owner_alive() {
 	[ -d "/proc/$_lpid" ] || return 1
 	[ -z "$_lstart" ] && return 0
 	[ "$(proc_starttime_of "$_lpid")" = "$_lstart" ]
-}
-lock_write_owner() {
-	echo "$$-$(proc_starttime_of $$)" > "${LOCK_DIR}/pid" 2>/dev/null
 }
 
 
@@ -120,15 +118,24 @@ find_daemon() {
 	return 1
 }
 
-# 停日志截断守护（cmdline 须含本 service.sh 路径才杀，防 pid 复用误杀）
+# 停日志/看护守护：pid 文件为 pid 或 pid-starttime，starttime
+# 不符（pid 复用）不杀；无 starttime 时回退 cmdline 含本路径才杀
 stop_trimmer() {
 	[ -f "$TRIM_PID_FILE" ] || return 0
-	_pid="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
+	_owner="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
+	_pid="${_owner%%-*}"
 	case "$_pid" in ''|*[!0-9]*) rm -f "$TRIM_PID_FILE"; return 0 ;; esac
 	if [ -d "/proc/${_pid}" ]; then
-		cmdline_of "/proc/${_pid}/cmdline"
-		case "$CMD_LINE" in
-			*"${MODDIR}/service.sh"*) kill "$_pid" 2>/dev/null ;;
+		case "$_owner" in
+			*-*)
+				lock_owner_alive "$_owner" && kill "$_pid" 2>/dev/null
+				;;
+			*)
+				cmdline_of "/proc/${_pid}/cmdline"
+				case "$CMD_LINE" in
+					*"${MODDIR}/service.sh"*) kill "$_pid" 2>/dev/null ;;
+				esac
+				;;
 		esac
 	fi
 	rm -f "$TRIM_PID_FILE"
@@ -176,24 +183,48 @@ stop_daemon() {
 }
 
 # 单实例锁：mkdir 原子创建；持有者已死或锁内无 pid 超时则夺锁（防残留死锁）
+# 夺残留锁：mv 原子搬走（多等待者只有一个成功），旧版 rm -rf
+# 竞态下会删掉别人刚建的新锁致双持锁。搬走后复查 owner，
+# 若此刻活着（夺到了新锁）尽量放回并放弃夺锁。
+steal_lock() {
+	_trash="${LOCK_DIR}.steal.$$"
+	rm -rf "$_trash" 2>/dev/null
+	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 1
+	_towner="$(cat "${_trash}/pid" 2>/dev/null)"
+	case "$_towner" in
+		''|*[!0-9-]*) ;;
+		*)
+			if lock_owner_alive "$_towner"; then
+				[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
+				rm -rf "$_trash" 2>/dev/null
+				return 1
+			fi
+			;;
+	esac
+	rm -rf "$_trash" 2>/dev/null
+	return 0
+}
+# 建锁后写 owner 并回读校验：夺锁竞态下 owner 文件可能被
+# 另一方改写，回读不符说明没真正持锁，必须重试不能进临界区
+lock_try_create() {
+	mkdir "$LOCK_DIR" 2>/dev/null || return 1
+	_my_owner="$$-$(proc_starttime_of $$)"
+	echo "$_my_owner" > "${LOCK_DIR}/pid" 2>/dev/null
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$_my_owner" ]
+}
 acquire_lock() {
 	# 细粒度等待：持有者正常只占锁约 1 秒（查守护+拉起），
 	# 最多等约 5 秒，不再 1 秒一轮干等 30 秒拖慢覆盖安装立即启动
 	_tries=0
-	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+	while :; do
+		lock_try_create && return 0
 		_owner="$(cat "${LOCK_DIR}/pid" 2>/dev/null)"
 		case "$_owner" in
 			''|*[!0-9-]*)
-				if [ "$_tries" -ge 5 ]; then
-					rm -rf "$LOCK_DIR"
-					continue
-				fi
+				[ "$_tries" -ge 5 ] && steal_lock
 				;;
 			*)
-				if ! lock_owner_alive "$_owner"; then
-					rm -rf "$LOCK_DIR"
-					continue
-				fi
+				lock_owner_alive "$_owner" || steal_lock
 				;;
 		esac
 		_tries=$((_tries + 1))
@@ -203,51 +234,153 @@ acquire_lock() {
 		fi
 		sleep 0.2
 	done
-	lock_write_owner
-	return 0
 }
 
 release_lock() {
-	case "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" in
-		"$$"|"$$-"*) rm -rf "$LOCK_DIR" ;;
+	# mv 搬走再验 owner，防校验与删除之间锁被夺重建时误删新锁
+	_trash="${LOCK_DIR}.rel.$$"
+	rm -rf "$_trash" 2>/dev/null
+	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 0
+	case "$(cat "${_trash}/pid" 2>/dev/null)" in
+		"$$"|"$$-"*) rm -rf "$_trash" 2>/dev/null ;;
+		*)
+			[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
+			rm -rf "$_trash" 2>/dev/null
+			;;
 	esac
 }
 trap release_lock EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# 日志守护：每小时检查 AppOpt.log，超限原地保留尾部四分之一（上限 256KB）；
-# 每日定期清理：清空 AppOpt.log 与 AppOpt.log.1，不等涨大才处理。
-# 守护以追加模式写日志，原地截断（不换 inode）不会写出空洞。
-# 守护进程消失或模块被禁用时自行退出。
+# 8889 归属检查：LISTEN socket 的 inode 与进程 fd 比对。
+# 输出 ours=守护在监听 / other:<pid>=他人占用 / none=无人监听。
+# 旧版只 grep 端口在监听，他人占 8889 也误报 Web 正常，
+# 守护活着但 Web 线程死了则永远无人发现。
+web_listen_state() {
+	_want_pid="$1"
+	_inodes="$(awk '$2 ~ /:22B9$/ && $4 == "0A" { print $10 }' /proc/net/tcp /proc/net/tcp6 2>/dev/null)"
+	[ -n "$_inodes" ] || { echo "none"; return; }
+	for _ino in $_inodes; do
+		for _fd in "/proc/${_want_pid}/fd/"*; do
+			[ "$(readlink "$_fd" 2>/dev/null)" = "socket:[${_ino}]" ] && { echo "ours"; return; }
+		done
+	done
+	# 异常路径才全表扫 fd 找占用者（正常路径只查守护自己）
+	for _ino in $_inodes; do
+		for _d in /proc/[0-9]*; do
+			for _fd in "${_d}/fd/"*; do
+				if [ "$(readlink "$_fd" 2>/dev/null)" = "socket:[${_ino}]" ]; then
+					echo "other:${_d#/proc/}"
+					return
+				fi
+			done
+		done
+	done
+	echo "other:unknown"
+}
+
+# 日志+看护守护（v254 修守护未运行）：原日志守护发现守护消失就
+# 自行退出，守护被杀/崩溃后无人拉起，WebUI 恒报 8889 无响应。
+# 现每 10 秒查守护存活，死了自动经 service.sh 拉起（退避防崩溃
+# 循环刷日志：连续失败间隔 10→30→60→120 秒封顶，稳定运行
+# 5 分钟后计数清零）；日志每小时截断/每日清理逻辑不变。
+# 模块被禁用/待卸载时自行退出，不拉起。
 ensure_trimmer() {
 	if [ -f "$TRIM_PID_FILE" ]; then
-		_pid="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
-		case "$_pid" in
-			''|*[!0-9]*) ;;
-			*)
-				if [ -d "/proc/${_pid}" ]; then
-					cmdline_of "/proc/${_pid}/cmdline"
+		_owner="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
+		# pid-starttime 身份对上即看护在跑（子 shell cmdline 形态
+		# 不可靠，不再只认 cmdline，防重复拉起第二个看护）
+		if lock_owner_alive "$_owner"; then
+			case "$_owner" in
+				*-*) return 0 ;;
+				*)
+					cmdline_of "/proc/${_owner}/cmdline"
 					case "$CMD_LINE" in
 						*"${MODDIR}/service.sh"*) return 0 ;;
 					esac
-				fi
-				;;
-		esac
+					;;
+			esac
+		fi
 	fi
 	(
 		trap - EXIT INT TERM
 		trap '' HUP
-		_chunk=60
-		[ "$LOG_INTERVAL" -lt 60 ] && _chunk="$LOG_INTERVAL"
+		# 写自己真实 pid-starttime（子 shell $$ 是父 pid，从 stat 读）
+		_self=""; IFS= read -r _self < /proc/self/stat 2>/dev/null
+		_self_pid="${_self%% *}"
+		case "$_self_pid" in
+			''|*[!0-9]*) ;;
+			*) echo "${_self_pid}-$(proc_starttime_of "$_self_pid")" > "$TRIM_PID_FILE" 2>/dev/null ;;
+		esac
+		_chunk=10
+		[ "$LOG_INTERVAL" -lt 10 ] && _chunk="$LOG_INTERVAL"
 		[ "$LOG_CLEAR_INTERVAL" -lt "$_chunk" ] && _chunk="$LOG_CLEAR_INTERVAL"
 		_elapsed=0
 		_clear_elapsed=0
+		_dead_fails=0
+		_dead_wait=0
+		_alive_streak=0
+		_web_bad=0
+		_web_cooldown=0
 		while :; do
 			sleep "$_chunk"
 			{ [ -e "${MODDIR}/disable" ] || [ -e "${MODDIR}/remove" ]; } && break
 			_pid="$(cat "$PID_FILE" 2>/dev/null)"
-			is_our_pid "$_pid" "$DAEMON_BIN" || break
+			if ! is_our_pid "$_pid" "$DAEMON_BIN"; then
+				# pid 文件丢失/过期时全表扫描确认真死了再拉起
+				_pid="$(find_daemon)"
+			fi
+			if [ -z "$_pid" ]; then
+				_alive_streak=0
+				if [ "$_dead_wait" -gt 0 ]; then
+					_dead_wait=$((_dead_wait - _chunk))
+					continue
+				fi
+				_dead_fails=$((_dead_fails + 1))
+				log_msg "守护未运行，自动拉起（第 ${_dead_fails} 次）"
+				APPOPT_RELAUNCH=1 sh "${MODDIR}/service.sh" >> "$LOG_FILE" 2>&1
+				_pid="$(cat "$PID_FILE" 2>/dev/null)"
+				if is_our_pid "$_pid" "$DAEMON_BIN"; then
+					log_msg "守护已自动拉起 pid=${_pid}"
+					_dead_wait=0
+				else
+					case "$_dead_fails" in
+						1) _dead_wait=10 ;;
+						2) _dead_wait=30 ;;
+						3) _dead_wait=60 ;;
+						*) _dead_wait=120 ;;
+					esac
+					log_msg "守护自动拉起失败，${_dead_wait} 秒后重试"
+				fi
+				continue
+			fi
+			_alive_streak=$((_alive_streak + _chunk))
+			[ "$_alive_streak" -ge 300 ] && _dead_fails=0
+			# 8889 归属：守护活着但无人监听（Web 线程死/绑不上）
+			# 连续 3 轮重启守护自愈（10 分钟冷却防循环）；
+			# 他人占用只记日志，守护绑定重试线程会在端口空出后自愈
+			[ "$_web_cooldown" -gt 0 ] && _web_cooldown=$((_web_cooldown - _chunk))
+			_web_state="$(web_listen_state "$_pid")"
+			case "$_web_state" in
+				ours)
+					_web_bad=0
+					;;
+				other:*)
+					[ "$_web_bad" = "0" ] && log_msg "Web 端口 8889 被其它进程占用（${_web_state}），守护将自动重试绑定"
+					_web_bad=1
+					;;
+				none)
+					_web_bad=$((_web_bad + 1))
+					if [ "$_web_bad" -ge 3 ] && [ "$_web_cooldown" -le 0 ]; then
+						log_msg "守护运行中但 Web 端口 8889 无人监听，重启守护自愈"
+						is_our_pid "$_pid" "$DAEMON_BIN" && kill "$_pid" 2>/dev/null
+						_web_bad=0
+						_web_cooldown=600
+						continue
+					fi
+					;;
+			esac
 			_elapsed=$((_elapsed + _chunk))
 			_clear_elapsed=$((_clear_elapsed + _chunk))
 			if [ "$_clear_elapsed" -ge "$LOG_CLEAR_INTERVAL" ]; then
@@ -278,7 +411,8 @@ ensure_trimmer() {
 			fi
 		done
 	) >/dev/null 2>&1 &
-	echo "$!" > "$TRIM_PID_FILE" 2>/dev/null
+	_trim_pid="$!"
+	echo "${_trim_pid}-$(proc_starttime_of "$_trim_pid")" > "$TRIM_PID_FILE" 2>/dev/null
 }
 
 wait_sys_boot_completed() {
@@ -299,7 +433,9 @@ if [ -e "${MODDIR}/disable" ] || [ -e "${MODDIR}/remove" ]; then
 	exit 0
 fi
 
-wait_sys_boot_completed
+# APPOPT_RELAUNCH=1 为看护/WebUI 自动拉起：系统早已开机完成，
+# 不等开机、不清日志（保留守护死亡原因供排查）
+[ "${APPOPT_RELAUNCH:-}" = "1" ] || wait_sys_boot_completed
 
 acquire_lock || exit 1
 
@@ -328,10 +464,13 @@ for _old_log in "${MODDIR}/runtime/AppOpt.log" "${MODDIR}/runtime/AppOpt.log.1";
 done
 
 # 重启后日志自动清理一遍：启动守护前清空旧日志与轮转日志，
-# 本次开机日志从标记行重新记，不带上次残留
-[ -f "$LOG_FILE" ] && : > "$LOG_FILE" 2>/dev/null
-[ -f "${LOG_FILE}.1" ] && : > "${LOG_FILE}.1" 2>/dev/null
-echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] service: 重启后日志已自动清理" >> "$LOG_FILE" 2>/dev/null
+# 本次开机日志从标记行重新记，不带上次残留。
+# 自动拉起（APPOPT_RELAUNCH=1）不清，死亡原因日志留着排查
+if [ "${APPOPT_RELAUNCH:-}" != "1" ]; then
+	[ -f "$LOG_FILE" ] && : > "$LOG_FILE" 2>/dev/null
+	[ -f "${LOG_FILE}.1" ] && : > "${LOG_FILE}.1" 2>/dev/null
+	echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] service: 重启后日志已自动清理" >> "$LOG_FILE" 2>/dev/null
+fi
 
 if [ ! -x "$DAEMON_BIN" ]; then
 	log_msg "守护二进制不存在或不可执行: ${DAEMON_BIN}"
@@ -358,6 +497,22 @@ if ! is_our_pid "$_daemon_pid" "$DAEMON_BIN"; then
 	rm -f "$PID_FILE"
 	exit 1
 fi
+
+# Web 端口真监听校验（8889=0x22B9，状态 0A=LISTEN）：0.2 秒一查
+# 最多约 1.6 秒，监听即走不拖安装；没监听只记日志不杀守护，
+# 守护侧绑定重试线程会自愈（旧守护占端口时等其退出后自动绑上）
+_i=0
+_web_state="none"
+while [ "$_i" -lt 8 ]; do
+	_web_state="$(web_listen_state "$_daemon_pid")"
+	[ "$_web_state" = "ours" ] && break
+	sleep 0.2; _i=$((_i + 1))
+done
+case "$_web_state" in
+	ours) ;;
+	other:*) log_msg "守护已启动但 Web 端口 8889 被其它进程占用（${_web_state}），守护将自动重试绑定" ;;
+	*) log_msg "守护已启动但 Web 端口 8889 暂未监听，守护将自动重试绑定" ;;
+esac
 
 ensure_trimmer
 log_msg "守护已启动 pid=${_daemon_pid}"

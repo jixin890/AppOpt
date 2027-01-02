@@ -140,25 +140,48 @@ find_daemon_pid() {
 		[ "$(cat "${_d}/comm" 2>/dev/null)" = "AppOpt" ] && _scan="${_scan} ${_d#/proc/}"
 	done
 	for _cand in $_pf $(pidof AppOpt 2>/dev/null) $_scan; do
-		case "$_cand" in ''|*[!0-9]*) continue ;; esac
-		[ -d "/proc/$_cand" ] || continue
-		proc_is_zombie "$_cand" && continue
-		_exe="$(readlink "/proc/$_cand/exe" 2>/dev/null)"
-		_exe="${_exe% (deleted)}"
-		if [ "$_exe" = "${MODDIR}/AppOpt" ]; then echo "$_cand"; return 0; fi
-		cmdline_of "/proc/$_cand/cmdline"; _cmd="$CMD_LINE"
-		_arg0="${_cmd%% *}"
-		case "$_arg0" in
-			"${MODDIR}/AppOpt"|*/AppOpt_Jixin/AppOpt) echo "$_cand"; return 0 ;;
-		esac
-		case "${_arg0##*/}" in
-			sh|bash|mksh|ash)
-				_rest="${_cmd#* }"
-				case "${_rest%% *}" in "${MODDIR}/AppOpt"|*/AppOpt_Jixin/AppOpt) echo "$_cand"; return 0 ;; esac
-				;;
-		esac
+		if is_our_daemon_pid "$_cand"; then echo "$_cand"; return 0; fi
 	done
 	echo ""
+}
+# 单 pid 身份校验（exe/cmdline 首参/解释器第二参，他人同名不认）
+is_our_daemon_pid() {
+	_cand="$1"
+	case "$_cand" in ''|*[!0-9]*) return 1 ;; esac
+	[ -d "/proc/$_cand" ] || return 1
+	proc_is_zombie "$_cand" && return 1
+	_exe="$(readlink "/proc/$_cand/exe" 2>/dev/null)"
+	_exe="${_exe% (deleted)}"
+	[ "$_exe" = "${MODDIR}/AppOpt" ] && return 0
+	cmdline_of "/proc/$_cand/cmdline"; _cmd="$CMD_LINE"
+	_arg0="${_cmd%% *}"
+	case "$_arg0" in
+		"${MODDIR}/AppOpt"|*/AppOpt_Jixin/AppOpt) return 0 ;;
+	esac
+	case "${_arg0##*/}" in
+		sh|bash|mksh|ash)
+			_rest="${_cmd#* }"
+			case "${_rest%% *}" in "${MODDIR}/AppOpt"|*/AppOpt_Jixin/AppOpt) return 0 ;; esac
+			;;
+	esac
+	return 1
+}
+# 全部自家守护 pid（双守护时重启须全停，只停一个另一个还占
+# 8889/旧模式，service.sh 见已有守护也不会拉新守护）
+find_all_daemon_pids() {
+	_out=""
+	for _d in /proc/[0-9]*; do
+		[ -d "$_d" ] || continue
+		[ "$(cat "${_d}/comm" 2>/dev/null)" = "AppOpt" ] || continue
+		_cand="${_d#/proc/}"
+		is_our_daemon_pid "$_cand" && _out="${_out} ${_cand}"
+	done
+	_pf=""; [ -f "${MODDIR}/runtime/AppOpt.pid" ] && IFS= read -r _pf < "${MODDIR}/runtime/AppOpt.pid" 2>/dev/null
+	case " ${_out} " in
+		*" ${_pf} "*) ;;
+		*) is_our_daemon_pid "$_pf" && _out="${_out} ${_pf}" ;;
+	esac
+	echo "$_out"
 }
 show_daemon_status() {
 	_pid="$(find_daemon_pid)"
@@ -209,31 +232,57 @@ api_set_run_mode() {
 # 停前重新身份校验防 pid 复用误杀；模块已禁用时不重启。
 restart_daemon() {
 	{ [ -e "${MODDIR}/disable" ] || [ -e "${MODDIR}/remove" ]; } && return 1
-	# 先停 eBPF 辅助，防旧辅助与新守护并存
+	[ -f "${MODDIR}/service.sh" ] || return 1
+	# 全量停：全部自家守护 + eBPF 辅助，逐个记 starttime，
+	# KILL 前复验身份+starttime 防 pid 复用误杀
+	_targets=""
+	for _pid in $(find_all_daemon_pids); do
+		proc_starttime "$_pid"
+		_targets="${_targets} ${_pid}:${PROC_START}"
+	done
 	for _d in /proc/[0-9]*; do
 		[ -d "$_d" ] || continue
 		[ "$(cat "${_d}/comm" 2>/dev/null)" = "AppOpt-ebpf" ] || continue
 		_ep="${_d#/proc/}"
 		_exe="$(readlink "/proc/$_ep/exe" 2>/dev/null)"; _exe="${_exe% (deleted)}"
-		case "$_exe" in "${MODDIR}/AppOpt-ebpf"|*/AppOpt_Jixin/AppOpt-ebpf) kill "$_ep" 2>/dev/null ;; esac
+		case "$_exe" in
+			"${MODDIR}/AppOpt-ebpf"|*/AppOpt_Jixin/AppOpt-ebpf)
+				proc_starttime "$_ep"
+				_targets="${_targets} ${_ep}:${PROC_START}"
+				;;
+		esac
 	done
-	[ -f "${MODDIR}/service.sh" ] || return 1
-	_pid="$(find_daemon_pid)"
-	if [ -n "$_pid" ]; then
-		kill "$_pid" 2>/dev/null
-		_i=0
-		while [ "$_i" -lt 5 ] && ! pid_gone "$_pid"; do
-			sleep 1; _i=$((_i+1))
+	for _m in $_targets; do
+		kill "${_m%%:*}" 2>/dev/null
+	done
+	_i=0
+	while [ "$_i" -lt 5 ]; do
+		_alive=""
+		for _m in $_targets; do
+			pid_gone "${_m%%:*}" || _alive="${_alive} ${_m}"
 		done
-		if ! pid_gone "$_pid" && [ "$(find_daemon_pid)" = "$_pid" ]; then
+		[ -z "$_alive" ] && break
+		sleep 1; _i=$((_i+1))
+	done
+	for _m in $_alive; do
+		_pid="${_m%%:*}"; _start="${_m#*:}"
+		if { [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; } \
+			&& { is_our_daemon_pid "$_pid" || [ "$(cat "/proc/$_pid/comm" 2>/dev/null)" = "AppOpt-ebpf" ]; }; then
 			kill -9 "$_pid" 2>/dev/null
-			_i=0
-			while [ "$_i" -lt 3 ] && ! pid_gone "$_pid"; do
-				sleep 1; _i=$((_i+1))
-			done
 		fi
-		pid_gone "$_pid" || return 1
-	fi
+	done
+	_i=0
+	while [ "$_i" -lt 3 ]; do
+		_still=""
+		for _m in $_targets; do
+			pid_gone "${_m%%:*}" || _still="${_still} ${_m}"
+		done
+		[ -z "$_still" ] && break
+		sleep 1; _i=$((_i+1))
+	done
+	[ -z "$_still" ] || return 1
+	# 停干净确认：不应再有自家守护残留
+	[ -z "$(find_all_daemon_pids)" ] || return 1
 	sh "${MODDIR}/service.sh" >/dev/null 2>&1
 	[ -n "$(find_daemon_pid)" ]
 }

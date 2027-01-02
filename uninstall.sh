@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# uninstall.sh - 卸载清理（v253 新增）
+# uninstall.sh - 卸载清理（v254：先停看护再停守护）
 # 1. 停守护（pid 文件 + /proc 身份校验，防误杀同名进程），含 eBPF 辅助进程
 # 2. 把自建 cpuset 组内任务移回根组并删组（默认组名 AppOpt，
 #    若 AppOpt.json 里配置了 cpuset_name 则以配置名为准，默认组一并清）
@@ -42,9 +42,6 @@ lock_owner_alive() {
 	[ -d "/proc/$_lpid" ] || return 1
 	[ -z "$_lstart" ] && return 0
 	[ "$(proc_starttime_of "$_lpid")" = "$_lstart" ]
-}
-lock_write_owner() {
-	echo "$$-$(proc_starttime_of $$)" > "${LOCK_DIR}/pid" 2>/dev/null
 }
 
 # 有界读取 cmdline，结果入 CMD_LINE（理由同 service.sh）
@@ -106,7 +103,28 @@ collect_our_pids() {
 	echo "$_found"
 }
 
+# 先停看护再停守护（v254）：看护会把死了的守护自动拉起，
+# 顺序反了卸载中途守护会被拉回来。pid 文件为 pid 或
+# pid-starttime，身份对上才杀，pid 复用不误杀。
+stop_keeper() {
+	[ -f "$TRIM_PID_FILE" ] || return 0
+	_owner="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
+	_pid="${_owner%%-*}"
+	case "$_pid" in ''|*[!0-9]*) return 0 ;; esac
+	[ -d "/proc/${_pid}" ] || return 0
+	case "$_owner" in
+		*-*) lock_owner_alive "$_owner" && kill "$_pid" 2>/dev/null ;;
+		*)
+			cmdline_of "/proc/${_pid}/cmdline"
+			case "$CMD_LINE" in
+				*"${MODDIR}/service.sh"*) kill "$_pid" 2>/dev/null ;;
+			esac
+			;;
+	esac
+}
+
 stop_daemon() {
+	stop_keeper
 	_targets="$(collect_our_pids)"
 	for _pid in $_targets; do
 		kill "$_pid" 2>/dev/null
@@ -136,21 +154,8 @@ stop_daemon() {
 		[ -z "$_alive" ] && break
 		sleep 1; _i=$((_i + 1))
 	done
-	# 日志截断守护：cmdline 须含本模块 service.sh 路径才杀
-	if [ -f "$TRIM_PID_FILE" ]; then
-		_pid="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
-		case "$_pid" in
-			''|*[!0-9]*) ;;
-			*)
-				if [ -d "/proc/${_pid}" ]; then
-					cmdline_of "/proc/${_pid}/cmdline"
-					case "$CMD_LINE" in
-						*"${MODDIR}/service.sh"*) kill "$_pid" 2>/dev/null ;;
-					esac
-				fi
-				;;
-		esac
-	fi
+	# 看护已在停守护前先停，这里再兜底一次防拉起竞态
+	stop_keeper
 }
 
 # 把一个 cpuset 组的 tasks 全部移回根组（先快照再逐个写，写失败忽略：
@@ -173,10 +178,13 @@ move_tasks_to_root() {
 # 失败且被忽略，不影响正常删组。
 remove_cpuset_group() {
 	# 系统保留组永不删（配置误写 top-app 等时保护系统组）
+	# 白名单：只删合法单段组名（与守护 valid_cpuset_name 同口径），
+	# 系统保留组/路径穿越/通配符一律不删
 	case "$1" in
-		foreground|background|top-app|system|system-background|restricted|system-control-apps|tasks|cpus|mems)
+		''|.*|*/*|*\\*|*..*|*[!A-Za-z0-9_.-]*|foreground|background|top-app|system|system-background|restricted|system-control-apps|tasks|cpus|mems|cgroup.procs|cpu_exclusive|mem_exclusive|sched_load_balance|notify_on_release)
 			return 0 ;;
 	esac
+	[ "${#1}" -ge 64 ] && return 0
 	_base="${CPUSET_ROOT}/$1"
 	[ -d "$_base" ] || return 0
 	_round=0
@@ -233,7 +241,7 @@ configured_cpuset_name() {
 		_name="$(sed -n 's/.*"cpuset_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${MODDIR}/AppOpt.json" 2>/dev/null | head -n 1)"
 	fi
 	case "$_name" in
-		''|.*|*/*|*..*|*[[:space:]]*|foreground|background|top-app|system|system-background|restricted|tasks|cpus|mems)
+		''|.*|*/*|*\\*|*..*|*[!A-Za-z0-9_.-]*|foreground|background|top-app|system|system-background|restricted|system-control-apps|tasks|cpus|mems|cgroup.procs|cpu_exclusive|mem_exclusive|sched_load_balance|notify_on_release)
 			_name="AppOpt" ;;
 	esac
 	[ "${#_name}" -ge 64 ] && _name="AppOpt"
@@ -242,30 +250,52 @@ configured_cpuset_name() {
 
 # 与 service.sh 共用单实例锁，避免卸载途中守护被重新拉起；
 # 等待超时也继续清理（卸载不能因锁失败而放弃）。
+# 夺残留锁：mv 原子搬走（多等待者只有一个成功），旧版 rm -rf
+# 竞态下会删掉别人刚建的新锁致双持锁。搬走后复查 owner，
+# 若此刻活着（夺到了新锁）尽量放回并放弃夺锁。
+steal_lock() {
+	_trash="${LOCK_DIR}.steal.$$"
+	rm -rf "$_trash" 2>/dev/null
+	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 1
+	_towner="$(cat "${_trash}/pid" 2>/dev/null)"
+	case "$_towner" in
+		''|*[!0-9-]*) ;;
+		*)
+			if lock_owner_alive "$_towner"; then
+				[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
+				rm -rf "$_trash" 2>/dev/null
+				return 1
+			fi
+			;;
+	esac
+	rm -rf "$_trash" 2>/dev/null
+	return 0
+}
+# 建锁后写 owner 并回读校验：夺锁竞态下 owner 文件可能被
+# 另一方改写，回读不符说明没真正持锁，必须重试不能进临界区
+lock_try_create() {
+	mkdir "$LOCK_DIR" 2>/dev/null || return 1
+	_my_owner="$$-$(proc_starttime_of $$)"
+	echo "$_my_owner" > "${LOCK_DIR}/pid" 2>/dev/null
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$_my_owner" ]
+}
 acquire_lock() {
 	_tries=0
-	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+	while :; do
+		lock_try_create && return 0
 		_owner="$(cat "${LOCK_DIR}/pid" 2>/dev/null)"
 		case "$_owner" in
 			''|*[!0-9-]*)
-				if [ "$_tries" -ge 5 ]; then
-					rm -rf "$LOCK_DIR"
-					continue
-				fi
+				[ "$_tries" -ge 5 ] && steal_lock
 				;;
 			*)
-				if ! lock_owner_alive "$_owner"; then
-					rm -rf "$LOCK_DIR"
-					continue
-				fi
+				lock_owner_alive "$_owner" || steal_lock
 				;;
 		esac
 		_tries=$((_tries + 1))
 		[ "$_tries" -ge 10 ] && return 1
 		sleep 1
 	done
-	lock_write_owner
-	return 0
 }
 
 LOCK_HELD=0

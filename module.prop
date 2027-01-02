@@ -1,7 +1,7 @@
 id=AppOpt_Jixin
 name=线程优化(WebUI)
-version=253
-versionCode=253
+version=254
+versionCode=254
 author=Suto&Jixin
 description=安卓应用线程优化程序(基于Suto的AppOpt二改缝合部分功能)。
 updateJson=https://gitee.com/jixinAppOpt/143jixin/raw/master/update.json

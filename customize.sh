@@ -77,15 +77,22 @@ extract_bin() {
 		ui_print "! 模块包内缺少 $_abi_dir 守护进程，请检查模块zip文件是否损坏"
 		abort "********************************************"
 	fi
-	if ! cp "$MODPATH/bin/$_abi_dir/AppOpt" "$MODPATH/AppOpt"; then
+	# 原子替换：先 cp 到临时文件再 mv 改名。直接 cp 覆盖运行中
+	# 旧守护的二进制会截断其 inode（ETXTBSY/旧进程映像损坏），
+	# rename 换新 inode，旧进程不受影响、停旧后新守护用新文件
+	if ! cp "$MODPATH/bin/$_abi_dir/AppOpt" "$MODPATH/.AppOpt.new" \
+		|| ! chmod 755 "$MODPATH/.AppOpt.new" \
+		|| ! mv -f "$MODPATH/.AppOpt.new" "$MODPATH/AppOpt"; then
+		rm -f "$MODPATH/.AppOpt.new" 2>/dev/null
 		ui_print "! 守护进程二进制复制失败, 安装中止"
 		abort "********************************************"
 	fi
 	# AppOpt-ebpf 是 eBPF 对象（非可执行程序）；缺失时守护回退
 	# /proc 轮询，只警告不中止。复制成功才删 bin/，失败可补救。
 	if [ -f "$MODPATH/bin/$_abi_dir/AppOpt-ebpf" ]; then
-		cp "$MODPATH/bin/$_abi_dir/AppOpt-ebpf" "$MODPATH/AppOpt-ebpf" \
-			|| ui_print "! AppOpt-ebpf 复制失败, eBPF 不可用将回退 /proc 轮询"
+		{ cp "$MODPATH/bin/$_abi_dir/AppOpt-ebpf" "$MODPATH/.AppOpt-ebpf.new" \
+			&& mv -f "$MODPATH/.AppOpt-ebpf.new" "$MODPATH/AppOpt-ebpf"; } \
+			|| { rm -f "$MODPATH/.AppOpt-ebpf.new" 2>/dev/null; ui_print "! AppOpt-ebpf 复制失败, eBPF 不可用将回退 /proc 轮询"; }
 	else
 		ui_print "! 未找到 AppOpt-ebpf, eBPF 不可用将回退 /proc 轮询"
 	fi
@@ -956,6 +963,38 @@ stop_old_procguard() {
 }
 # 清残留锁（v252 搬入适配本版锁名/格式）：只删 owner 已死或
 # pid 非法的 .service.lock/.control.lock，存活持有者一律保留。
+# 删残留锁目录：mv 原子搬走后复查 owner 仍已死才删，
+# 防校验与删除之间锁被新持有者重建时误删（双持锁竞态）
+remove_stale_lock_dir() {
+	_ld="$1"
+	_trash="${_ld}.steal.$$"
+	rm -rf "$_trash" 2>/dev/null
+	mv "$_ld" "$_trash" 2>/dev/null || return 0
+	_towner=""
+	[ -f "${_trash}/pid" ] && IFS= read -r _towner < "${_trash}/pid" 2>/dev/null
+	[ -n "$_towner" ] || { [ -f "${_trash}/owner" ] && IFS= read -r _towner < "${_trash}/owner" 2>/dev/null; }
+	_tpid="${_towner%%-*}"; _tstart=""
+	case "$_towner" in *-*) _tstart="${_towner#*-}" ;; esac
+	case "$_tpid" in
+		''|*[!0-9]*) rm -rf "$_trash" 2>/dev/null ;;
+		*)
+			if ! pid_alive "$_tpid"; then
+				rm -rf "$_trash" 2>/dev/null
+			elif [ -n "$_tstart" ]; then
+				proc_starttime "$_tpid"
+				if [ "$PROC_START" != "$_tstart" ]; then
+					rm -rf "$_trash" 2>/dev/null
+				else
+					[ -d "$_ld" ] || mv "$_trash" "$_ld" 2>/dev/null
+					rm -rf "$_trash" 2>/dev/null
+				fi
+			else
+				[ -d "$_ld" ] || mv "$_trash" "$_ld" 2>/dev/null
+				rm -rf "$_trash" 2>/dev/null
+			fi
+			;;
+	esac
+}
 cleanup_stale_locks() {
 	for _ld in "$MODPATH/runtime/.service.lock" "$MODPATH/runtime/.control.lock" \
 		"$OLD_DIR/runtime/.service.lock" "$OLD_DIR/runtime/.control.lock" \
@@ -970,18 +1009,76 @@ cleanup_stale_locks() {
 		case "$_lpid" in
 			''|*[!0-9]*)
 				# 空 owner 可能是刚建锁未写 pid：目录够旧才删
-				[ -n "$(find "$_ld" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$_ld" 2>/dev/null
+				[ -n "$(find "$_ld" -maxdepth 0 -mmin +1 2>/dev/null)" ] && remove_stale_lock_dir "$_ld"
 				;;
 			*)
 				if ! pid_alive "$_lpid"; then
-					rm -rf "$_ld" 2>/dev/null
+					remove_stale_lock_dir "$_ld"
 				elif [ -n "$_lstart" ]; then
 					proc_starttime "$_lpid"
-					[ "$PROC_START" != "$_lstart" ] && rm -rf "$_ld" 2>/dev/null
+					[ "$PROC_START" != "$_lstart" ] && remove_stale_lock_dir "$_ld"
 				fi
 				;;
 		esac
 	done
+}
+# 停旧看护（v254）：看护会把死了的守护自动拉起，覆盖安装停旧
+# 守护前必须先停旧看护，否则它会把旧守护拉回来与新守护抢端口/
+# 绑核。身份认 .logtrim.pid 的 pid-starttime（旧版纯 pid 回退
+# cmdline 含 AppOpt_Jixin/service.sh），pid 复用不误杀。
+stop_old_keeper() {
+	_marks=""
+	for _tf in "$MODPATH/runtime/.logtrim.pid" "$OLD_DIR/runtime/.logtrim.pid"; do
+		[ -n "$OLD_DIR" ] || case "$_tf" in "$MODPATH"*) ;; *) continue ;; esac
+		_owner=""; [ -f "$_tf" ] && IFS= read -r _owner < "$_tf" 2>/dev/null
+		_pid="${_owner%%-*}"; _start=""
+		case "$_owner" in *-*) _start="${_owner#*-}" ;; esac
+		case "$_pid" in ''|*[!0-9]*) continue ;; esac
+		[ "$_pid" = "$$" ] && continue
+		pid_alive "$_pid" || continue
+		if [ -n "$_start" ]; then
+			proc_starttime "$_pid"
+			[ "$PROC_START" = "$_start" ] || continue
+		else
+			cmdline_of "/proc/$_pid/cmdline"
+			case "$CMD_LINE" in *AppOpt_Jixin/service.sh*) ;; *) continue ;; esac
+			proc_starttime "$_pid"; _start="$PROC_START"
+		fi
+		case " $_marks " in *" ${_pid}:${_start} "*) ;; *) _marks="${_marks} ${_pid}:${_start}" ;; esac
+	done
+	[ -n "$_marks" ] || return 0
+	for _m in $_marks; do kill "${_m%%:*}" 2>/dev/null; done
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_alive=""
+		for _m in $_marks; do
+			_pid="${_m%%:*}"; _start="${_m#*:}"
+			if pid_alive "$_pid" && { [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; }; then
+				_alive="${_alive} ${_m}"
+			fi
+		done
+		[ -z "$_alive" ] && return 0
+		sleep 0.2; _i=$((_i+1))
+	done
+	for _m in $_alive; do
+		_pid="${_m%%:*}"; _start="${_m#*:}"
+		if [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; then
+			kill -9 "$_pid" 2>/dev/null
+		fi
+	done
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_still=""
+		for _m in $_alive; do
+			_pid="${_m%%:*}"; _start="${_m#*:}"
+			if pid_alive "$_pid" && { [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; }; then
+				_still="${_still} ${_m}"
+			fi
+		done
+		[ -z "$_still" ] && return 0
+		sleep 0.2; _i=$((_i+1))
+	done
+	return 1
 }
 immediate_start() {
 	# 覆盖安装默认启用：安装器会把旧模块的 disable/remove 标记带到
@@ -1010,6 +1107,10 @@ immediate_start() {
 		return 0
 	fi
 	ui_print "- 系统运行中,立即启动 AppOpt……"
+	if ! stop_old_keeper; then
+		ui_print "- ⚠ 旧看护未能退出, 未立即启动新进程, 重启后生效"
+		return 0
+	fi
 	if ! stop_old_procguard; then
 		ui_print "- ⚠ 旧进程守护未能退出, 未立即启动新进程, 重启后生效"
 		return 0
