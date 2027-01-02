@@ -21,7 +21,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{config_loader, init_inotify, load_config, resolve_config_path, CHECK_INTERVAL, CONFIG_FILE, CURRENT_CONFIG};
+use crate::config::{config_loader, init_inotify, load_config_detailed, resolve_config_path, CHECK_INTERVAL, CONFIG_FILE, CURRENT_CONFIG};
 use crate::cpuset::{init_cpu_topo, set_base_cpuset, valid_cpuset_name};
 use crate::ebpf_mode::{
     affinity_check, full_scan, rescan, event_dispatch, comm_map_init,
@@ -242,12 +242,15 @@ fn main() {
     // 配置损坏/不可读不退出：以空配置启动，Web 照常可用，
     // 用户修好 applist.conf 后 inotify 热重载自动生效。
     // 旧版直接 exit，守护未运行、8889 无响应且无从修复。
-    let initial_config = match load_config(&config_file, &topo, &mut tmp_mtime) {
-        Some(cfg) => cfg,
-        None => {
+    // v255: 初始加载也区分不可读/解析失败落日志（暂存路径迁移
+    // 后不可读与规则写坏是两类问题，排查方向不同）
+    let initial_config = match load_config_detailed(&config_file, &topo, &mut tmp_mtime) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => crate::config::AppConfig::empty(topo.clone()),
+        Err(e) => {
             eprintln!(
-                "警告: 初始配置加载失败（{} 损坏或不可读），以空配置启动，修复后自动热重载",
-                config_file
+                "警告: 初始配置加载失败（{}），以空配置启动，修复后自动热重载",
+                e
             );
             crate::config::AppConfig::empty(topo.clone())
         }

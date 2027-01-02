@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::apply_affinity::{read_cmdline, task_tids};
 use crate::cache::ProcCache;
 use crate::config::{
-    config_reload_now, resolve_config_path, spec_like,
+    config_file_for_edit, config_reload_now, resolve_config_path, spec_like,
     CHECK_INTERVAL, CONFIG_FILE, CURRENT_CONFIG, FORCE_RELOAD, PARSE_FAILS,
 };
 use crate::cpuset::{base_cpuset_name, create_cpuset_dir, parse_cpu_spec, valid_cpuset_name, CpuSet, CpuTopology, DEFAULT_CPUSET_NAME};
@@ -406,11 +406,21 @@ fn dispatch(out: &mut TcpStream, req: &Request) -> bool {
         ("POST", "/api/feature") => feature_api(req),
         ("POST", "/api/cloud/clean") => cloud_clean_api(req),
         ("POST", "/api/reload") => {
+            settings_reload_apply();
             FORCE_RELOAD.store(true, Ordering::Release);
-            if config_reload_now() {
-                (200, json!({ "ok": true }).to_string())
-            } else {
-                err_json(500, "规则重载失败（配置文件不可读或解析失败）")
+            // v255: 不可读/解析失败区分透出；不可读时守护已自动
+            // 回退同名模块目录候选并更新保存路径，成功回带新路径
+            match config_reload_now() {
+                Ok(()) => {
+                    // 保存路径同步落盘：暂存目录已迁移/消失时，
+                    // 正式目录 AppOpt.json 里可能还留着暂存路径
+                    settings_save();
+                    (200, json!({
+                        "ok": true,
+                        "config_file": lock_ignore_poison(&CONFIG_FILE).clone(),
+                    }).to_string())
+                }
+                Err(e) => err_json(500, &e),
             }
         }
         _ => err_json(404, "not found"),
@@ -428,14 +438,37 @@ fn feature_api(req: &Request) -> (u16, String) {
         return err_json(400, "缺少 name/on 字段或类型不对");
     };
     match crate::feature::feature_set(name, on) {
-        Ok(()) => {
+        Ok(detail) => {
             if settings_save() {
-                (200, json!({ "ok": true, "features": crate::feature::features_json() }).to_string())
+                (200, json!({ "ok": true, "detail": detail, "features": crate::feature::features_json() }).to_string())
             } else {
                 err_json(500, "开关已生效但落盘失败，重启后可能恢复")
             }
         }
-        Err(e) => err_json(409, &e),
+        Err(e) => {
+            // 执行失败不假报已生效（409 + 真实状态），但用户意图保留：
+            // 写回内存并落盘，开机 apply 按保存意图重试（ksud 迟加载、
+            // Joyose 未就绪等瞬时失败不因一次失败丢开关）。
+            // 内存与落盘同源（settings_save 读同一批原子量），不漂移；
+            // features 里 on/set 是意图，running/component/state 等是
+            // 脚本回读的真实系统状态，两者不一致即未生效。
+            let recorded = crate::feature::feature_record_intent(name, on);
+            let msg = if recorded && settings_save() {
+                format!("{}；意图已保存供开机重试，当前未生效", e)
+            } else if recorded {
+                format!("{}；意图已记录但落盘失败，重启后可能丢失，当前未生效", e)
+            } else {
+                e
+            };
+            (
+                409,
+                json!({
+                    "ok": false, "err": msg,
+                    "features": crate::feature::features_json(),
+                })
+                .to_string(),
+            )
+        }
     }
 }
 
@@ -457,7 +490,7 @@ fn cloud_clean_api(req: &Request) -> (u16, String) {
     ) else {
         return err_json(400, "字段类型不对");
     };
-    if only.is_some_and(|s| !matches!(s, "cosa" | "games")) {
+    if only.is_some_and(|s| !matches!(s, "cosa" | "games" | "com.oplus.cosa" | "com.oplus.games")) {
         return err_json(400, "未知清理目标");
     }
     match crate::feature::cloud_clean(
@@ -652,14 +685,11 @@ fn rule_api(req: &Request) -> (u16, String) {
         return err_json(400, "无效的 CPU 规格");
     }
 
-    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    let file = config_file_for_edit();
     match rule_upsert(&file, pkg, thread, cpus, app_name) {
-        RuleEdit::Ok => {
-            if config_reload_now() {
-                (200, json!({ "ok": true }).to_string())
-            } else {
-                err_json(500, "规则已写入但重载失败")
-            }
+        RuleEdit::Ok => match config_reload_now() {
+            Ok(()) => (200, json!({ "ok": true }).to_string()),
+            Err(e) => err_json(500, &format!("规则已写入但{}", e)),
         }
         RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
         _ => err_json(500, "配置文件写入失败"),
@@ -683,19 +713,16 @@ fn rule_del_api(req: &Request) -> (u16, String) {
         return err_json(400, "名称含有非法字符");
     }
 
-    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    let file = config_file_for_edit();
     let result = if all.unwrap_or(false) {
         rule_delete_pkg(&file, pkg)
     } else {
         rule_delete(&file, pkg, thread)
     };
     match result {
-        RuleEdit::Ok => {
-            if config_reload_now() {
-                (200, json!({ "ok": true }).to_string())
-            } else {
-                err_json(500, "规则已删除但重载失败")
-            }
+        RuleEdit::Ok => match config_reload_now() {
+            Ok(()) => (200, json!({ "ok": true }).to_string()),
+            Err(e) => err_json(500, &format!("规则已删除但{}", e)),
         }
         RuleEdit::NotFound => err_json(404, "规则不存在"),
         RuleEdit::Conflict => err_json(409, "状态冲突"),
@@ -722,14 +749,11 @@ fn rule_rename_api(req: &Request) -> (u16, String) {
         return (200, json!({ "ok": true }).to_string());
     }
 
-    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    let file = config_file_for_edit();
     match rule_rename(&file, old, new) {
-        RuleEdit::Ok => {
-            if config_reload_now() {
-                (200, json!({ "ok": true }).to_string())
-            } else {
-                err_json(500, "规则已重命名但重载失败")
-            }
+        RuleEdit::Ok => match config_reload_now() {
+            Ok(()) => (200, json!({ "ok": true }).to_string()),
+            Err(e) => err_json(500, &format!("规则已重命名但{}", e)),
         }
         RuleEdit::NotFound => err_json(404, "原包名不存在"),
         RuleEdit::Conflict => err_json(409, "目标包名已存在规则"),
@@ -924,6 +948,43 @@ fn config_set_api(req: &Request) -> (u16, String) {
 
 pub const SETTINGS_FILE: &str = "./AppOpt.json";
 
+/// 设置文件实际路径：cwd 正常时恒为 ./AppOpt.json（暂存目录运行
+/// 时设置随暂存迁移，不写旧正式目录）；cwd 已删除（暂存目录被
+/// 管理器迁移/清理而守护还活着）时改走配置所在模块目录/
+/// 固定模块目录下已存在的 AppOpt.json，避免重载把设置读成
+/// 默认值、保存写进已删除目录。
+pub fn settings_file_path() -> String {
+    if std::env::current_dir().is_ok() {
+        return SETTINGS_FILE.to_string();
+    }
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let cfg = lock_ignore_poison(&CONFIG_FILE).clone();
+    if let Some(parent) = std::path::Path::new(&cfg).parent() {
+        // 配置所在目录的正式/暂存对应目录也查（cwd 已删除时
+        // 设置文件可能只在对应目录里，限本模块 id）
+        if parent.file_name().is_some_and(|n| n == "AppOpt_Jixin") {
+            if let Some(cp) = crate::config::counterpart_module_dir(parent) {
+                dirs.push(cp);
+            }
+        }
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.push(std::path::PathBuf::from(crate::config::MODULE_DIR_CANONICAL));
+    dirs.push(std::path::PathBuf::from(crate::config::MODULE_DIR_STAGING));
+    for d in &dirs {
+        let cand = d.join("AppOpt.json");
+        if cand.is_file() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+    for d in &dirs {
+        if d.is_dir() {
+            return d.join("AppOpt.json").to_string_lossy().into_owned();
+        }
+    }
+    format!("{}/AppOpt.json", crate::config::MODULE_DIR_CANONICAL)
+}
+
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
@@ -1043,6 +1104,13 @@ impl Settings {
 }
 
 pub fn settings_load(path: &str) -> Settings {
+    let resolved;
+    let path = if path == SETTINGS_FILE {
+        resolved = settings_file_path();
+        resolved.as_str()
+    } else {
+        path
+    };
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) => Settings::from_json(&v),
@@ -1067,12 +1135,17 @@ pub fn settings_load(path: &str) -> Settings {
 pub fn settings_save() -> bool {
     // 快照与落盘同锁，旧快照不覆盖新设置
     let _guard = lock_ignore_poison(&SAVE_LOCK);
+    // 先单独取 config_file 并释放锁：临时 guard 若写在结构体
+    // 字面量里，生命周期会延长到整句结束，settings_file_path
+    // 再锁 CONFIG_FILE 时自死锁（cwd 已删除走候选路径时触发）。
+    let config_file = lock_ignore_poison(&CONFIG_FILE).clone();
+    let save_path = settings_file_path();
     Settings {
         web_enable: WEB_WANTED.load(Ordering::Relaxed),
         mode: MODE_FORCE.load(Ordering::Relaxed),
         check_interval: CHECK_INTERVAL.load(Ordering::Relaxed).max(1),
         cpuset_name: base_cpuset_name(),
-        config_file: lock_ignore_poison(&CONFIG_FILE).clone(),
+        config_file,
         oiface: match crate::feature::OIFACE_SET.load(Ordering::Relaxed) {
             1 => Some(true),
             2 => Some(false),
@@ -1087,5 +1160,49 @@ pub fn settings_save() -> bool {
             "default".to_string()
         },
     }
-    .save(SETTINGS_FILE)
+    .save(&save_path)
+}
+
+/// 重读 AppOpt.json 进内存并 apply 开关（导入备份后 /api/reload 调用；
+/// 旧版只重载规则，导入的开关不生效还会被下一次落盘覆盖）
+pub fn settings_reload_apply() {
+    let st = settings_load(SETTINGS_FILE);
+    let prev_oiface = crate::feature::OIFACE_SET.load(Ordering::Relaxed);
+    let prev_joyose = crate::feature::JOYOSE_GUARD.load(Ordering::Relaxed);
+    let prev_irq = crate::feature::IRQ_GUARD.load(Ordering::Relaxed);
+    let prev_ksud = crate::feature::KSUD_GUARD.load(Ordering::Relaxed);
+    CHECK_INTERVAL.store(st.check_interval, Ordering::Release);
+    MODE_FORCE.store(st.mode, Ordering::Release);
+    crate::feature::OIFACE_SET.store(
+        match st.oiface { Some(true) => 1, Some(false) => 2, None => 0 },
+        Ordering::Release,
+    );
+    crate::feature::JOYOSE_GUARD.store(st.joyose_guard, Ordering::Release);
+    crate::feature::IRQ_GUARD.store(st.irqbalance_guard, Ordering::Release);
+    crate::feature::KSUD_GUARD.store(st.ksud_guard, Ordering::Release);
+    crate::config::RUN_MODE_ASOUL.store(st.run_mode == "asoul", Ordering::Release);
+    // 只 apply 与内存不同的项，普通 reload 不误动开关。
+    // 意图已先写入内存原子量，feature_set 失败不清除（保留待开机
+    // apply 重试），但失败必须落日志，不静默假生效
+    thread::spawn(move || {
+        let apply = |name: &str, on: bool| {
+            if let Err(e) = crate::feature::feature_set(name, on) {
+                eprintln!("设置重载 apply: {} 失败（意图保留）: {}", name, e);
+            }
+        };
+        if let Some(on) = st.oiface {
+            if prev_oiface != if on { 1 } else { 2 } {
+                apply("oiface", on);
+            }
+        }
+        if prev_joyose != st.joyose_guard {
+            apply("joyose", st.joyose_guard);
+        }
+        if prev_irq != st.irqbalance_guard {
+            apply("irqbalance", st.irqbalance_guard);
+        }
+        if st.ksud_guard && !prev_ksud {
+            apply("ksud", true);
+        }
+    });
 }

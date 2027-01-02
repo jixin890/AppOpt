@@ -194,57 +194,268 @@ pub static CURRENT_CONFIG: Mutex<Option<Arc<AppConfig>>> = Mutex::new(None);
 
 pub static PARSE_FAILS: AtomicUsize = AtomicUsize::new(0);
 
-/// 模块目录 = 守护进程工作目录（service.sh 先 cd $MODDIR 再启动）
+/// 模块目录 = 守护进程工作目录（service.sh 先 cd $MODDIR 再启动）。
+/// 覆盖安装立即启动时 cwd 是暂存目录 modules_update/<id>，管理器
+/// 重启/迁移后该目录消失，cwd 甚至已删除（getcwd 失败）——此时
+/// 返回 None，路径解析改走固定模块目录候选，不再整体失效。
 pub fn module_dir() -> Option<PathBuf> {
     std::env::current_dir().ok()?.canonicalize().ok()
 }
 
+/// 本模块固定目录（Magisk/KSU/APatch 均为 /data/adb 下）
+pub const MODULE_DIR_CANONICAL: &str = "/data/adb/modules/AppOpt_Jixin";
+pub const MODULE_DIR_STAGING: &str = "/data/adb/modules_update/AppOpt_Jixin";
+
+/// modules/<id> <-> modules_update/<id> 对应目录（同前缀、同 id）。
+/// 不是这种形态返回 None。
+pub(crate) fn counterpart_module_dir(dir: &Path) -> Option<PathBuf> {
+    let id = dir.file_name()?;
+    if id == "." || id == ".." {
+        return None;
+    }
+    let parent = dir.parent()?;
+    let other = match parent.file_name()?.to_str()? {
+        "modules" => "modules_update",
+        "modules_update" => "modules",
+        _ => return None,
+    };
+    Some(parent.parent()?.join(other).join(id))
+}
+
+/// 是否暂存目录形态 modules_update/<id>
+fn is_staging_dir(dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "modules_update")
+}
+
+/// 规范化模块目录：modules_update/<id> 映射到 modules/<id>，
+/// 其余原样。v255 根治：暂存路径被存进 AppOpt.json 后，迁移后
+/// 重载恒报不可读——规范化后保存的永远是正式目录路径。
+fn canonical_module_dir(dir: &Path) -> PathBuf {
+    if is_staging_dir(dir) {
+        counterpart_module_dir(dir).unwrap_or_else(|| dir.to_path_buf())
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// 允许的模块目录集合（安全边界）：当前 cwd、其 modules/
+/// modules_update 对应目录、本模块固定正式/暂存目录。
+/// 其它模块目录（如 modules/Other）不在集合内，一律拒绝。
+fn allowed_module_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let push = |d: PathBuf, dirs: &mut Vec<PathBuf>| {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    };
+    if let Some(cwd) = module_dir() {
+        if let Some(cp) = counterpart_module_dir(&cwd) {
+            push(cp, &mut dirs);
+        }
+        push(cwd, &mut dirs);
+    }
+    push(PathBuf::from(MODULE_DIR_CANONICAL), &mut dirs);
+    push(PathBuf::from(MODULE_DIR_STAGING), &mut dirs);
+    dirs
+}
+
+/// 目录是否在允许集合内：词法相等，或 canonicalize 后相等
+/// （/data/adb 等上层符号链接时两边同口径比较）。
+fn dir_allowed(dir: &Path, allowed: &[PathBuf]) -> bool {
+    if allowed.iter().any(|a| a == dir) {
+        return true;
+    }
+    let Ok(canon) = dir.canonicalize() else {
+        return false;
+    };
+    allowed.iter().any(|a| {
+        a == &canon || a.canonicalize().is_ok_and(|ac| ac == canon)
+    })
+}
+
+fn valid_config_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".conf")
+        && !matches!(lower.as_str(), "appopt.json" | "gamelist.prop" | "module.prop")
+}
+
 /// 把 config_file 限制在模块目录内，返回规范化绝对路径；越界/非法返回 None。
-/// 相对路径含 .. 一律拒绝；已存在文件按 canonicalize 判定（防符号链接逃逸），
-/// 不存在时 canonicalize 父目录再拼文件名（父目录须在模块目录内）。
+/// v255：modules_update/<id> 自动映射 modules/<id>（保存路径规范化到
+/// 正式目录）；仅当正式目录文件尚不存在、而守护正从暂存目录运行且
+/// 暂存文件可读时（全新安装未重启），才暂用暂存路径——迁移后重载
+/// 回退会再切到正式目录。相对路径含 .. 一律拒绝；已存在文件按
+/// canonicalize 判定（防符号链接逃逸到模块目录外）。
 pub fn resolve_config_path(s: &str) -> Option<String> {
     let s = s.trim();
     if s.is_empty() || s.len() >= 256 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let base = module_dir()?;
     let p = Path::new(s);
-    if !p.is_absolute()
-        && p.components().any(|c| matches!(c, Component::ParentDir))
-    {
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
-    let joined = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
-    let file_name = joined.file_name()?.to_os_string();
+    let cwd = module_dir();
+    let allowed = allowed_module_dirs();
+    // 意图目录：绝对路径取其父目录；相对路径取 cwd（cwd 已删除时
+    // 取固定正式目录）；相对路径只允许模块根目录下单文件。
+    let (intended_dir, file_name) = if p.is_absolute() {
+        let name = p.file_name()?.to_os_string();
+        (p.parent()?.to_path_buf(), name)
+    } else {
+        let mut comps = p.components().filter(|c| !matches!(c, Component::CurDir));
+        let name = comps.next()?.as_os_str().to_os_string();
+        if comps.next().is_some() {
+            return None;
+        }
+        let dir = cwd.clone().unwrap_or_else(|| PathBuf::from(MODULE_DIR_CANONICAL));
+        (dir, name)
+    };
     if file_name == "." || file_name == ".." {
         return None;
     }
-    let resolved = match joined.canonicalize() {
-        Ok(c) => {
-            if c.is_dir() {
-                return None;
-            }
-            c
-        }
-        Err(_) => {
-            let parent = joined.parent()?.canonicalize().ok()?;
-            parent.join(&file_name)
+    let name_str = file_name.to_string_lossy();
+    if !valid_config_name(&name_str) {
+        return None;
+    }
+    if !dir_allowed(&intended_dir, &allowed) {
+        return None;
+    }
+    // 候选目录按优先序：规范化正式目录、意图目录、对应目录、cwd、固定目录
+    let mut cand_dirs: Vec<PathBuf> = Vec::new();
+    let push_dir = |d: PathBuf, v: &mut Vec<PathBuf>| {
+        if dir_allowed(&d, &allowed) && !v.contains(&d) {
+            v.push(d);
         }
     };
-    if resolved == base || !resolved.starts_with(&base) {
-        return None;
+    push_dir(canonical_module_dir(&intended_dir), &mut cand_dirs);
+    push_dir(intended_dir.clone(), &mut cand_dirs);
+    if let Some(cp) = counterpart_module_dir(&intended_dir) {
+        push_dir(cp, &mut cand_dirs);
     }
-    // 只允许模块根目录下 .conf 配置文件，防覆盖脚本/设置/token/gamelist
-    if resolved.parent() != Some(base.as_path()) {
-        return None;
+    if let Some(c) = &cwd {
+        push_dir(canonical_module_dir(c), &mut cand_dirs);
+        push_dir(c.clone(), &mut cand_dirs);
     }
-    let name = file_name.to_string_lossy().to_ascii_lowercase();
-    if !name.ends_with(".conf")
-        || matches!(name.as_str(), "appopt.json" | "gamelist.prop" | "module.prop")
+    push_dir(PathBuf::from(MODULE_DIR_CANONICAL), &mut cand_dirs);
+    push_dir(PathBuf::from(MODULE_DIR_STAGING), &mut cand_dirs);
+
+    // 已存在文件优先（正式目录在前）；符号链接逃逸出允许目录一律拒绝，
+    // 不回退到其它候选掩盖越界指向。
+    for dir in &cand_dirs {
+        let cand = dir.join(&file_name);
+        if let Ok(canon) = cand.canonicalize() {
+            if canon.is_dir() {
+                continue;
+            }
+            let parent = canon.parent()?;
+            if !dir_allowed(parent, &allowed) {
+                return None;
+            }
+            return canon.to_str().map(str::to_string);
+        }
+    }
+    // 文件尚不存在：守护正从暂存目录运行且意图是暂存/相对路径时，
+    // 先在暂存目录建/用（全新安装正式目录还不存在，映射过去会读空）；
+    // 其余情况一律规范化到正式目录。
+    let cwd_is_staging = cwd.as_deref().is_some_and(is_staging_dir);
+    let chosen_dir = if cwd_is_staging && is_staging_dir(&intended_dir) {
+        intended_dir
+    } else {
+        canonical_module_dir(&intended_dir)
+    };
+    chosen_dir.join(&file_name).to_str().map(str::to_string)
+}
+
+/// 同名模块目录候选（重载不可读时回退）：当前路径的正式/暂存
+/// 对应路径、cwd 下同名文件、固定正式/暂存目录同名文件。
+/// 全部经允许目录过滤，其它模块的路径不会被生成或尝试。
+fn config_candidates(current: &str) -> Vec<String> {
+    let allowed = allowed_module_dirs();
+    let cur = Path::new(current.trim());
+    let Some(file_name) = cur.file_name() else {
+        return Vec::new();
+    };
+    if !valid_config_name(&file_name.to_string_lossy()) {
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let push_dir = |d: PathBuf, v: &mut Vec<PathBuf>| {
+        if dir_allowed(&d, &allowed) && !v.contains(&d) {
+            v.push(d);
+        }
+    };
+    if let Some(parent) = cur.parent() {
+        // 现保存路径经 resolve 校验入内存，其正式/暂存对应目录
+        // 同为本模块目录：cwd 已删除时允许集合只剩固定路径，
+        // 对应目录须从现路径本身推导（限本模块 id，防 Other 串入）
+        if parent.file_name().is_some_and(|n| n == "AppOpt_Jixin") {
+            for d in [
+                canonical_module_dir(parent),
+                parent.to_path_buf(),
+            ] {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            if let Some(cp) = counterpart_module_dir(parent) {
+                if !dirs.contains(&cp) {
+                    dirs.push(cp);
+                }
+            }
+        } else {
+            push_dir(canonical_module_dir(parent), &mut dirs);
+            push_dir(parent.to_path_buf(), &mut dirs);
+            if let Some(cp) = counterpart_module_dir(parent) {
+                push_dir(cp, &mut dirs);
+            }
+        }
+    }
+    if let Some(cwd) = module_dir() {
+        push_dir(canonical_module_dir(&cwd), &mut dirs);
+        push_dir(cwd, &mut dirs);
+    }
+    push_dir(PathBuf::from(MODULE_DIR_CANONICAL), &mut dirs);
+    push_dir(PathBuf::from(MODULE_DIR_STAGING), &mut dirs);
+    dirs.iter()
+        .filter_map(|d| d.join(file_name).to_str().map(str::to_string))
+        .collect()
+}
+
+/// 当前配置路径（规则编辑用）：现路径可读直接用；不可读时回退
+/// 同名模块目录候选并更新保存路径，避免编辑写进已迁移的暂存目录。
+pub fn config_file_for_edit() -> String {
+    let current = lock_ignore_poison(&CONFIG_FILE).clone();
+    if fs::metadata(&current).is_ok_and(|m| m.is_file()) {
+        return current;
+    }
+    for cand in config_candidates(&current) {
+        if cand != current && fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
+            adopt_config_path(&cand);
+            return cand;
+        }
+    }
+    current
+}
+
+/// 采用新配置路径：更新内存保存路径、落盘设置、触发 inotify
+/// 重新监听（loader 线程消费 FORCE_RELOAD 时 rewatch 新文件）。
+fn adopt_config_path(path: &str) {
     {
-        return None;
+        let mut guard = lock_ignore_poison(&CONFIG_FILE);
+        if *guard == path {
+            return;
+        }
+        eprintln!("配置路径已切换: {} -> {}", guard, path);
+        *guard = path.to_string();
     }
-    resolved.to_str().map(str::to_string)
+    FORCE_RELOAD.store(true, Ordering::Release);
+    // 落盘失败不回滚内存路径（下次保存/重启映射仍会规范化），
+    // 但必须留日志，不静默假保存。
+    if !crate::web::settings_save() {
+        eprintln!("警告: 配置路径 {} 已生效但落盘 AppOpt.json 失败", path);
+    }
 }
 
 /// 校验 CPU 规格形态
@@ -461,25 +672,62 @@ fn add_rule(
     true
 }
 
-/// 加载配置文件，返回 None 表示未变化或解析失败
-pub fn load_config(
+/// 配置加载失败分类（v255 区分透出，不再笼统报
+/// "不可读或解析失败"）：不可读可触发同名候选回退，
+/// 解析失败保留旧配置且不回退掩盖坏文件。
+#[derive(Debug)]
+pub enum ConfigLoadError {
+    /// 文件不存在/无权限/IO 错误，附路径与系统错误
+    Unreadable(String),
+    /// 文件可读但内容无效（非法 UTF-8 或 0 条有效规则）
+    Parse(String),
+}
+
+impl std::fmt::Display for ConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigLoadError::Unreadable(m) => write!(f, "配置文件不可读：{}", m),
+            ConfigLoadError::Parse(m) => write!(f, "配置文件解析失败：{}", m),
+        }
+    }
+}
+
+/// 加载配置文件：Ok(Some)=新配置，Ok(None)=mtime 未变化，
+/// Err 区分不可读/解析失败。
+pub fn load_config_detailed(
     config_file: &str,
     topo: &CpuTopology,
     last_mtime: &mut i64,
-) -> Option<AppConfig> {
-    let metadata = fs::metadata(config_file).ok()?;
+) -> Result<Option<AppConfig>, ConfigLoadError> {
+    let metadata = fs::metadata(config_file).map_err(|e| {
+        ConfigLoadError::Unreadable(format!("{}（{}）", config_file, e))
+    })?;
+    if !metadata.is_file() {
+        return Err(ConfigLoadError::Unreadable(format!(
+            "{}（不是普通文件）",
+            config_file
+        )));
+    }
     let mtime = metadata
         .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
+        .and_then(|t| {
+            t.duration_since(UNIX_EPOCH)
+                .map_err(|_| io::Error::other("mtime 早于纪元"))
+        })
+        .map_err(|e| ConfigLoadError::Unreadable(format!("{}（{}）", config_file, e)))?
         .as_nanos() as i64;
 
     if *last_mtime == mtime && *last_mtime != -1 {
-        return None;
+        return Ok(None);
     }
 
-    let content = fs::read_to_string(config_file).ok()?;
+    let content = fs::read_to_string(config_file).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            ConfigLoadError::Parse(format!("{}（不是合法 UTF-8 文本）", config_file))
+        } else {
+            ConfigLoadError::Unreadable(format!("{}（{}）", config_file, e))
+        }
+    })?;
     let content = content.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(content);
 
     let mut rules: Vec<AffinityRule> = Vec::new();
@@ -611,11 +859,13 @@ pub fn load_config(
     *last_mtime = mtime;
     PARSE_FAILS.store(fail_cnt, Ordering::Relaxed);
 
-    // 全量解析失败（有内容但 0 条有效规则）：返回 None，热重载保留旧配置不替换；
-    // 空文件/纯注释（fail_cnt==0）视为用户主动清空，正常生效。初始加载仍由 main 退出。
+    // 全量解析失败（有内容但 0 条有效规则）：报错，热重载保留旧配置不替换；
+    // 空文件/纯注释（fail_cnt==0）视为用户主动清空，正常生效。
     if rules.is_empty() && fail_cnt > 0 {
-        eprintln!("警告: 配置解析失败（{} 行无效、0 条有效规则），保留旧配置", fail_cnt);
-        return None;
+        return Err(ConfigLoadError::Parse(format!(
+            "{}（{} 行无效、0 条有效规则，保留旧配置）",
+            config_file, fail_cnt
+        )));
     }
 
     // 独占/选举保留强核分配：优先规则集∩hp 的最高核，多规则尽量错开
@@ -666,7 +916,7 @@ pub fn load_config(
         eprintln!("警告: {} 条规则因格式无效被跳过", fail_cnt);
     }
 
-    Some(AppConfig {
+    Ok(Some(AppConfig {
         rules,
         rules_by_pkg,
         names,
@@ -675,7 +925,7 @@ pub fn load_config(
         reserved_by_pkg,
         all_reserved,
         topo: topo.clone(),
-    })
+    }))
 }
 
 pub fn config_loader() {
@@ -750,27 +1000,122 @@ fn disable_inotify(inotify_fd: i32) {
 
 static RELOAD_LOCK: Mutex<()> = Mutex::new(());
 
-/// 串行化重载，旧快照不覆盖新配置；返回是否已装载新配置
-fn config_reload(last_mtime: &mut i64) -> bool {
-    let _guard = lock_ignore_poison(&RELOAD_LOCK);
-    let Some(cfg) = lock_ignore_poison(&CURRENT_CONFIG).clone() else {
-        return false;
-    };
-    let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    let Some(new_cfg) = load_config(&file, &cfg.topo, last_mtime) else {
-        return false;
-    };
+/// 上次重载错误（轮询去重日志，同一错误不每轮刷屏）
+static LAST_RELOAD_ERR: Mutex<String> = Mutex::new(String::new());
+
+fn install_config(new_cfg: AppConfig) {
     {
         let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
         *guard = Some(Arc::new(new_cfg));
     }
     CONFIG_UPDATED.store(true, Ordering::Release);
-    true
 }
 
-pub fn config_reload_now() -> bool {
+/// 串行化重载，旧快照不覆盖新配置。
+/// Ok(true)=已装载新配置（含路径回退后 mtime 未变），
+/// Ok(false)=未变化，Err=区分不可读/解析失败的透出信息。
+/// 现路径不可读时自动回退同名模块目录候选（modules_update
+/// 迁移到 modules 后暂存路径失效是典型场景），成功后更新
+/// 保存路径；解析失败不回退，避免旧候选掩盖坏文件。
+fn config_reload_detailed(last_mtime: &mut i64) -> Result<bool, String> {
+    let _guard = lock_ignore_poison(&RELOAD_LOCK);
+    let Some(cfg) = lock_ignore_poison(&CURRENT_CONFIG).clone() else {
+        return Err("规则重载失败（配置未就绪）".to_string());
+    };
+    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    // 先规范化现保存路径：暂存路径且正式文件已存在时直接切正式
+    // 目录（adopt 落盘），不再等它变不可读才回退。
+    let file = match resolve_config_path(&file) {
+        Some(resolved) if resolved != file
+            && fs::metadata(&resolved).is_ok_and(|m| m.is_file()) =>
+        {
+            adopt_config_path(&resolved);
+            resolved
+        }
+        _ => file,
+    };
+    match load_config_detailed(&file, &cfg.topo, last_mtime) {
+        Ok(Some(new_cfg)) => {
+            install_config(new_cfg);
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(ConfigLoadError::Parse(m)) => {
+            Err(format!("规则重载失败（配置文件解析失败：{}）", m))
+        }
+        Err(ConfigLoadError::Unreadable(first)) => {
+            let mut tried: Vec<String> = vec![file.clone()];
+            // 透出以现保存路径的错误为准，候选列表附后供排查
+            let last_err = first;
+            for cand in config_candidates(&file) {
+                if tried.contains(&cand) {
+                    continue;
+                }
+                tried.push(cand.clone());
+                // 候选各自独立 mtime 判定：迁移文件 mtime 不变时
+                // Ok(None) 也算回退成功（规则本就是同一份）。
+                let mut cand_mtime = *last_mtime;
+                match load_config_detailed(&cand, &cfg.topo, &mut cand_mtime) {
+                    Ok(Some(new_cfg)) => {
+                        *last_mtime = cand_mtime;
+                        install_config(new_cfg);
+                        adopt_config_path(&cand);
+                        return Ok(true);
+                    }
+                    Ok(None) => {
+                        adopt_config_path(&cand);
+                        return Ok(true);
+                    }
+                    Err(ConfigLoadError::Parse(m)) => {
+                        // 候选可读但内容坏：路径本身是对的，更新
+                        // 保存路径后按解析失败透出，不再试其它候选。
+                        *last_mtime = cand_mtime;
+                        adopt_config_path(&cand);
+                        return Err(format!(
+                            "规则重载失败（配置文件解析失败：{}）",
+                            m
+                        ));
+                    }
+                    Err(ConfigLoadError::Unreadable(_)) => {}
+                }
+            }
+            Err(format!(
+                "规则重载失败（配置文件不可读：{}；已尝试同名模块目录候选：{}）",
+                last_err,
+                tried.join(", ")
+            ))
+        }
+    }
+}
+
+/// 轮询/inotify 重载：成功清错误记录，失败同错只记一条日志
+fn config_reload(last_mtime: &mut i64) -> bool {
+    match config_reload_detailed(last_mtime) {
+        Ok(changed) => {
+            lock_ignore_poison(&LAST_RELOAD_ERR).clear();
+            changed
+        }
+        Err(e) => {
+            let mut last = lock_ignore_poison(&LAST_RELOAD_ERR);
+            if *last != e {
+                eprintln!("{}", e);
+                *last = e;
+            }
+            false
+        }
+    }
+}
+
+/// 立即重载（Web「全部应用」/规则编辑后）：错误区分透出给前端
+pub fn config_reload_now() -> Result<(), String> {
     let mut mtime: i64 = -1;
-    config_reload(&mut mtime)
+    match config_reload_detailed(&mut mtime) {
+        Ok(_) => {
+            lock_ignore_poison(&LAST_RELOAD_ERR).clear();
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn inotify_handle(interval: u64, last_mtime: &mut i64) {
@@ -857,7 +1202,8 @@ fn inotify_rewatch(inotify_fd: i32) -> bool {
     unsafe {
         libc::inotify_rm_watch(inotify_fd, inotify_wd.try_into().unwrap_or_default());
     }
-    let cfg_cstr = match CString::new(lock_ignore_poison(&CONFIG_FILE).clone()) {
+    let cfg_path = lock_ignore_poison(&CONFIG_FILE).clone();
+    let cfg_cstr = match CString::new(cfg_path) {
         Ok(c) => c,
         Err(_) => {
             eprintln!("错误: 配置文件路径包含非法字符，降级为轮询模式");
@@ -879,4 +1225,137 @@ fn inotify_rewatch(inotify_fd: i32) -> bool {
     }
     INOTIFY_WD.store(new_wd, Ordering::Release);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpuset::CpuSet;
+
+    fn test_topo() -> CpuTopology {
+        let set = |a: usize, b: usize| {
+            let mut s = CpuSet::new();
+            for c in a..=b {
+                s.set(c);
+            }
+            s
+        };
+        CpuTopology {
+            present_cpus: set(0, 7),
+            present_str: "0-7".to_string(),
+            mems_str: "0".to_string(),
+            cpuset_enabled: false,
+            e_core: set(0, 3),
+            p_core: set(4, 5),
+            hp_core: set(6, 7),
+            ranked_cpus: vec![7, 6, 5, 4, 3, 2, 1, 0],
+        }
+    }
+
+    #[test]
+    fn staging_dir_maps_to_canonical() {
+        let staging = Path::new("/data/adb/modules_update/AppOpt_Jixin");
+        assert_eq!(
+            canonical_module_dir(staging),
+            PathBuf::from("/data/adb/modules/AppOpt_Jixin")
+        );
+        assert_eq!(
+            counterpart_module_dir(Path::new("/data/adb/modules/AppOpt_Jixin")),
+            Some(PathBuf::from("/data/adb/modules_update/AppOpt_Jixin"))
+        );
+        // 非 modules/modules_update 形态不映射
+        assert_eq!(counterpart_module_dir(Path::new("/data/adb/other/AppOpt_Jixin")), None);
+        assert_eq!(
+            canonical_module_dir(Path::new("/data/adb/modules/AppOpt_Jixin")),
+            PathBuf::from("/data/adb/modules/AppOpt_Jixin")
+        );
+    }
+
+    #[test]
+    fn resolve_staging_config_normalizes_to_modules() {
+        // 守护不在暂存目录运行时，暂存保存路径规范化到正式目录
+        assert_eq!(
+            resolve_config_path("/data/adb/modules_update/AppOpt_Jixin/applist.conf"),
+            Some("/data/adb/modules/AppOpt_Jixin/applist.conf".to_string())
+        );
+        assert_eq!(
+            resolve_config_path("/data/adb/modules/AppOpt_Jixin/applist.conf"),
+            Some("/data/adb/modules/AppOpt_Jixin/applist.conf".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_outside_module_dir() {
+        // 其它模块目录、模块目录外、子目录、..、非 .conf 一律拒绝
+        assert_eq!(resolve_config_path("/data/adb/modules/Other/applist.conf"), None);
+        assert_eq!(resolve_config_path("/data/adb/modules_update/Other/applist.conf"), None);
+        assert_eq!(resolve_config_path("/etc/applist.conf"), None);
+        assert_eq!(resolve_config_path("../applist.conf"), None);
+        assert_eq!(resolve_config_path("sub/applist.conf"), None);
+        assert_eq!(resolve_config_path("/data/adb/modules/AppOpt_Jixin/AppOpt.json"), None);
+        assert_eq!(resolve_config_path("/data/adb/modules/AppOpt_Jixin/service.sh"), None);
+        assert_eq!(resolve_config_path(""), None);
+    }
+
+    #[test]
+    fn candidates_fall_back_to_canonical_first() {
+        let cands = config_candidates("/data/adb/modules_update/AppOpt_Jixin/applist.conf");
+        assert_eq!(
+            cands.first().map(String::as_str),
+            Some("/data/adb/modules/AppOpt_Jixin/applist.conf")
+        );
+        assert!(cands.contains(&"/data/adb/modules_update/AppOpt_Jixin/applist.conf".to_string()));
+        // 候选只含本模块正式/暂存目录，不含其它模块
+        assert!(cands.iter().all(|c| !c.contains("/Other/")));
+    }
+
+    #[test]
+    fn load_distinguishes_unreadable_and_parse() {
+        let topo = test_topo();
+        let dir = std::env::temp_dir().join(format!("appopt_cfg_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut mtime = -1;
+
+        let missing = dir.join("missing.conf");
+        match load_config_detailed(missing.to_str().unwrap(), &topo, &mut mtime) {
+            Err(ConfigLoadError::Unreadable(m)) => assert!(m.contains("missing.conf")),
+            other => panic!("应为不可读, got {:?}", other.map(|_| ())),
+        }
+
+        let bad = dir.join("bad.conf");
+        fs::write(&bad, "!!!不是规则!!!\n").unwrap();
+        mtime = -1;
+        match load_config_detailed(bad.to_str().unwrap(), &topo, &mut mtime) {
+            Err(ConfigLoadError::Parse(m)) => assert!(m.contains("0 条有效规则")),
+            other => panic!("应为解析失败, got {:?}", other.map(|_| ())),
+        }
+
+        let bin = dir.join("bin.conf");
+        fs::write(&bin, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        mtime = -1;
+        match load_config_detailed(bin.to_str().unwrap(), &topo, &mut mtime) {
+            Err(ConfigLoadError::Parse(_)) => {}
+            other => panic!("非法 UTF-8 应为解析失败, got {:?}", other.map(|_| ())),
+        }
+
+        let good = dir.join("good.conf");
+        fs::write(&good, "com.example=0-3 # 示例\n").unwrap();
+        mtime = -1;
+        let cfg = load_config_detailed(good.to_str().unwrap(), &topo, &mut mtime)
+            .expect("合法规则应加载")
+            .expect("应有新配置");
+        assert_eq!(cfg.rules.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_display_distinguishes_kind() {
+        assert!(ConfigLoadError::Unreadable("x".into())
+            .to_string()
+            .starts_with("配置文件不可读"));
+        assert!(ConfigLoadError::Parse("x".into())
+            .to_string()
+            .starts_with("配置文件解析失败"));
+    }
 }
