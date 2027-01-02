@@ -12,6 +12,8 @@ pub struct ProcScanState {
     pub tracked_pids: HashSet<i32>,
     pub last_proc_total: i32,
     pub force_affinity: bool,
+    /// 显式强制扫描（配置变更/模式切换）：不受最小扫描间隔门控
+    pub scan_forced: bool,
     pub last_full_scan: Instant,
     seen_tids: HashSet<i32>,
 }
@@ -25,6 +27,7 @@ impl ProcScanState {
             tracked_pids: HashSet::new(),
             last_proc_total: 0,
             force_affinity: false,
+            scan_forced: false,
             last_full_scan: Instant::now() - Duration::from_secs(3600),
             seen_tids: HashSet::new(),
         }
@@ -38,6 +41,7 @@ pub fn proc_scan(cfg: &AppConfig, state: &mut ProcScanState) -> usize {
     // 迁移一遍致卡顿), 只恢复本轮消失的旧条目, 删规则/asoul
     // 由 task_apply 当场恢复移除。
     state.last_full_scan = Instant::now();
+    state.scan_forced = false;
     state.seen_tids.clear();
     let old_tids: Vec<i32> = state.cache.tasks.keys().copied().collect();
 
@@ -48,9 +52,13 @@ pub fn proc_scan(cfg: &AppConfig, state: &mut ProcScanState) -> usize {
             proc_tasks(pid, pkg, has_thread_rules, cfg, &mut state.cache, &mut state.seen_tids);
         },
     );
-    for tid in old_tids {
-        if !state.seen_tids.contains(&tid) {
-            state.cache.task_del_restore(tid, &cfg.topo);
+    // /proc 读取失败（total=0）时 seen 为空，不得把全部已绑
+    // 线程误判消失恢复
+    if current_proc_total > 0 {
+        for tid in old_tids {
+            if !state.seen_tids.contains(&tid) {
+                state.cache.task_del_restore(tid, &cfg.topo);
+            }
         }
     }
 
@@ -89,6 +97,17 @@ pub fn cache_sync(state: &mut ProcScanState, cfg: &AppConfig) {
                 break;
             }
         }
+    }
+
+    // 开机进程数持续增长会让每轮都全量扫描（/proc 全走 +
+    // 全部命中线程 task_apply），与桌面/解锁抢 CPU；非显式
+    // 触发的扫描最小间隔 4 秒，期间 scan_all_proc 保持置位，
+    // 下轮到期再扫，新进程最多迟绑一个间隔
+    if need_reload
+        && !state.scan_forced
+        && state.last_full_scan.elapsed() < Duration::from_secs(4)
+    {
+        return;
     }
 
     if need_reload {

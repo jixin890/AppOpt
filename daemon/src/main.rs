@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use crate::config::{config_loader, init_inotify, load_config_detailed, resolve_config_path, CHECK_INTERVAL, CONFIG_FILE, CURRENT_CONFIG};
 use crate::cpuset::{init_cpu_topo, set_base_cpuset, valid_cpuset_name};
 use crate::ebpf_mode::{
-    affinity_check, full_scan, rescan, event_dispatch, comm_map_init,
-    ebpf_init, EbpfState, EBPF_DROPPED,
+    affinity_check, coalesce_events, delayed_rescan_should_start, full_scan, rescan,
+    rescan_deadline_push, scan_step, event_dispatch, comm_map_init, ebpf_init, EbpfState,
+    EBPF_DROPPED,
 };
 use crate::proc_mode::{cache_sync, ProcScanState};
 use crate::web::{
@@ -81,6 +82,30 @@ fn print_help(prog_name: &str) {
     println!("  }}");
     println!("  线程 RenderThread 绑定到 CPU 6-7");
     println!("  线程 Thread-1 绑定到 CPU 0-5");
+}
+
+/// 守护自身降优先级并避开最强核：开机全量扫描/事件风暴时
+/// 守护与桌面、解锁、systemui 抢强核是卡顿来源。nice 5 +
+/// affinity 去掉 hp1（核数>=4 时），子线程/子进程继承；
+/// 绑核下发本身是短系统调用，不受影响。只降不升：外部已
+/// 设更高 nice 时不改回。
+fn limit_daemon_priority(topo: &crate::cpuset::CpuTopology) {
+    unsafe {
+        let cur = libc::getpriority(libc::PRIO_PROCESS, 0);
+        if cur < 5 {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+        }
+    }
+    if topo.present_cpus.count() >= 4 {
+        if let Some(&hp1) = topo.ranked_cpus.first() {
+            let mut mask = topo.present_cpus;
+            mask.bits[hp1 / crate::cpuset::CPU_WORD_BITS] &=
+                !(1u64 << (hp1 % crate::cpuset::CPU_WORD_BITS));
+            if mask.count() >= 2 {
+                let _ = mask.set_affinity(0);
+            }
+        }
+    }
 }
 
 fn main() {
@@ -213,13 +238,38 @@ fn main() {
     // 先设置 cpuset 路径再初始化拓扑，init_cpu_topo 会创建 BASE_CPUSET 目录
     set_base_cpuset(&cpuset_name);
     let topo = init_cpu_topo();
+    limit_daemon_priority(&topo);
 
-    if fs::metadata(&config_file).is_err() {
-        let initial_content = "# 规则编写与使用说明请参考 http://AppOpt.suto.top\n\n";
-        if fs::write(&config_file, initial_content).is_ok() {
-            println!("配置文件不存在，重建一个空的配置文件: {}", config_file);
+    // config_file 指向的文件缺失（如旧 json 指向自定义名、升级
+    // 未保留）：回退模块目录 applist.conf 并记日志，绝不静默
+    // 建空文件以空规则运行（全机线程 0-7）。
+    let config_file = if fs::metadata(&config_file).is_err() {
+        let fallback = resolve_config_path("./applist.conf");
+        match fallback {
+            Some(fb) if fb != config_file && fs::metadata(&fb).is_ok() => {
+                eprintln!(
+                    "警告: 配置文件 {} 不存在，回退到 {}",
+                    config_file, fb
+                );
+                fb
+            }
+            _ => {
+                let initial_content =
+                    "# 规则编写与使用说明请参考 http://AppOpt.suto.top\n\n";
+                if fs::write(&config_file, initial_content).is_ok() {
+                    println!("配置文件不存在，重建一个空的配置文件: {}", config_file);
+                }
+                config_file
+            }
         }
-    }
+    } else {
+        config_file
+    };
+    println!(
+        "运行模式: {} / 配置文件: {}",
+        if st.run_mode == "asoul" { "asoul（游戏只识别不绑定）" } else { "default" },
+        config_file
+    );
 
     {
         let mut guard = lock_ignore_poison(&CONFIG_FILE);
@@ -277,9 +327,19 @@ fn main() {
 
     let mut proc_state: Option<ProcScanState> = None;
     let mut affinity_deadline = Instant::now();
-    // eBPF 漏事件兜底：周期增量重扫 + 丢事件计数增长时提前重扫
-    let mut ebpf_rescan_deadline = Instant::now();
+    // eBPF 漏事件兜底：60 秒周期重扫；丢事件时提前，但两次
+    // 重扫最小间隔 30 秒（旧逻辑风暴中每 5 秒全量重扫，
+    // 重扫本身又加重风暴形成恶性循环）
+    let mut ebpf_last_rescan = Instant::now();
     let mut ebpf_dropped_seen: u64 = 0;
+    let mut ebpf_dropped_pending = false;
+    // 待派发事件队列：合并去重后限时分片派发，风暴不饿死
+    // 配置重载/周期同步，也不一次性占满主循环
+    let mut pending_events: std::collections::VecDeque<crate::ebpf_mode::EbpfProcEvent> =
+        std::collections::VecDeque::new();
+    // 游戏启动后延迟重扫时刻表（补绑启动期新线程）
+    let mut rescan_deadlines: std::collections::VecDeque<Instant> =
+        std::collections::VecDeque::new();
     let prog_start = Instant::now();
     let mut web_stats_deadline = Instant::now();
     // 预支 60 秒使首次重试立即到期
@@ -317,8 +377,11 @@ fn main() {
         if mode == 2 && ebpf_state.is_some() {
             println!("工作模式切换: /proc 轮询");
             ebpf_state = None;
+            pending_events.clear();
+            rescan_deadlines.clear();
             let cache = proc_state.get_or_insert_with(ProcScanState::new);
             cache.scan_all_proc = true;
+            cache.scan_forced = true;
             cache.last_proc_count = 0;
             cache.force_affinity = true;
             affinity_deadline = Instant::now();
@@ -340,6 +403,8 @@ fn main() {
                 } else {
                     println!("工作模式切换: eBPF 事件驱动");
                     full_scan(&cfg, &mut new_es);
+                    ebpf_last_rescan = Instant::now();
+                    ebpf_dropped_pending = false;
                     ebpf_state = Some(new_es);
                     affinity_deadline = Instant::now();
                 }
@@ -355,6 +420,8 @@ fn main() {
                 let r = comm_map_init(&mut es.bpf, &cfg.pkgs, es.comm_capacity);
                 if !r {
                     full_scan(&cfg, es);
+                    ebpf_last_rescan = Instant::now();
+                    ebpf_dropped_pending = false;
                 }
                 r
             } else {
@@ -376,6 +443,8 @@ fn main() {
                     eprintln!("eBPF: 重载后白名单容量仍不足，回退到 /proc 轮询");
                 } else {
                     full_scan(&cfg, &mut new_es);
+                    ebpf_last_rescan = Instant::now();
+                    ebpf_dropped_pending = false;
                     ebpf_state = Some(new_es);
                 }
             }
@@ -389,53 +458,124 @@ fn main() {
         }
 
         if let Some(es) = ebpf_state.as_mut() {
-            match es.event_rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(event) => {
-                    event_dispatch(&event, &cfg, es);
-                    // 每轮限量处理，事件风暴不饿死配置/周期任务
-                    for _ in 0..512 {
-                        match es.event_rx.try_recv() {
-                            Ok(event) => event_dispatch(&event, &cfg, es),
-                            Err(_) => break,
+            // 无待派发且无扫描任务时阻塞等事件；有积压时短等，
+            // 保证分片派发/扫描持续推进不被 recv 睡满 1 秒
+            if pending_events.is_empty() {
+                let wait = if es.scan_job.is_some() {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_secs(1)
+                };
+                match es.event_rx.recv_timeout(wait) {
+                    Ok(event) => {
+                        pending_events.push_back(event);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        ebpf_dead = true;
+                    }
+                }
+            }
+            // 排空通道合并去重：同 tid 只留最后一条（FORK 后
+            // RENAME 只留 RENAME，只有 FORK 时保留跟踪子线程）。
+            // 待派发队列上限 4096：旧逻辑每轮排空 4096 只派发
+            // 128，风暴下队列无界增长且每轮全队列合并去重，
+            // 主循环被合并本身占满；超限事件留通道，通道满后
+            // 读线程丢弃计数、重扫兜底。
+            let mut drained = 0usize;
+            while drained < 4096 && pending_events.len() < 4096 {
+                match es.event_rx.try_recv() {
+                    Ok(event) => {
+                        drained += 1;
+                        pending_events.push_back(event);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        ebpf_dead = true;
+                        break;
+                    }
+                }
+            }
+            if drained > 0 && pending_events.len() > 1 {
+                pending_events = coalesce_events(pending_events);
+            }
+            // 限时分片派发：每轮最多 128 条/6ms，剩余下轮继续，
+            // 配置/周期任务不被事件风暴饿死，桌面有喘息
+            let batch_start = Instant::now();
+            let mut dispatched = 0usize;
+            while let Some(event) = pending_events.pop_front() {
+                if let Some(pkg) = event_dispatch(&event, &cfg, es) {
+                    // 目标包刚启动：游戏线程在启动后数秒内陆续
+                    // 创建/改名，安排 3 秒与 10 秒两次延迟重扫
+                    // 补绑，不等 60 秒周期重扫（启动期全 0-7）。
+                    if crate::config::is_game_pkg(&pkg, "") {
+                        for delay in [3u64, 10] {
+                            rescan_deadline_push(
+                                &mut rescan_deadlines,
+                                Instant::now() + Duration::from_secs(delay),
+                            );
                         }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    ebpf_dead = true;
+                dispatched += 1;
+                if dispatched >= 128
+                    || (dispatched % 16 == 0 && batch_start.elapsed() >= Duration::from_millis(6))
+                {
+                    break;
                 }
             }
+            // 分片扫描限时推进（开机/配置变更/周期重扫）
+            if es.scan_job.is_some() {
+                scan_step(es, Duration::from_millis(6));
+            }
 
-            if affinity_deadline.elapsed() >= Duration::from_secs(1) {
+            if affinity_deadline.elapsed() >= Duration::from_millis(500) {
                 affinity_check(es, &cfg);
                 affinity_deadline = Instant::now();
             }
-            // 漏事件兜底：每 60 秒增量重扫；RingBuf/通道丢过
-            // 事件则 5 秒内提前重扫，漏掉的新进程/改名不永久漏绑
+            // 漏事件兜底：60 秒周期重扫；丢过事件则满 30 秒
+            // 最小间隔即提前重扫，漏绑不永久、风暴不自激
             let dropped = EBPF_DROPPED.load(Ordering::Relaxed);
             if dropped != ebpf_dropped_seen {
                 ebpf_dropped_seen = dropped;
-                if ebpf_rescan_deadline.elapsed() < Duration::from_secs(55) {
-                    ebpf_rescan_deadline = Instant::now()
-                        .checked_sub(Duration::from_secs(55))
-                        .unwrap_or_else(Instant::now);
-                }
+                ebpf_dropped_pending = true;
             }
-            if ebpf_rescan_deadline.elapsed() >= Duration::from_secs(60) {
-                ebpf_rescan_deadline = Instant::now();
+            let since_rescan = ebpf_last_rescan.elapsed();
+            // 延迟时刻到期但扫描未完时不消费，扫描一结束即补扫
+            // （旧逻辑先 pop 再判 scan_job，延迟重扫被吞）
+            if delayed_rescan_should_start(
+                &mut rescan_deadlines,
+                Instant::now(),
+                es.scan_job.is_some(),
+                since_rescan >= Duration::from_secs(60)
+                    || (ebpf_dropped_pending && since_rescan >= Duration::from_secs(30)),
+            ) {
+                ebpf_last_rescan = Instant::now();
+                ebpf_dropped_pending = false;
                 rescan(&cfg, es);
+            }
+            // 积压/扫描未完时短睡让出 CPU：限时分片只限制单轮
+            // 阻塞，无间隔连环推进仍是满核占用，正撞解锁动画
+            if !pending_events.is_empty() || es.scan_job.is_some() {
+                thread::sleep(Duration::from_millis(2));
             }
         } else {
             let cache = proc_state.get_or_insert_with(ProcScanState::new);
             if config_changed {
                 cache.scan_all_proc = true;
+                cache.scan_forced = true;
                 cache.last_proc_count = 0;
             }
             cache_sync(cache, &cfg);
             if affinity_deadline.elapsed() >= Duration::from_secs(5u64.saturating_mul(interval)) || cache.force_affinity {
-                cache.cache.affinity_sync(&cfg, 0);
+                // 分片同步：旧实现 force 时全量 affinity_sync(0)
+                // 一次性走完数千线程，开机 proc 模式每轮扫描后
+                // 都卡一轮；现每轮 512 条、队列排空才清 force
+                cache.cache.affinity_sync(&cfg, 512);
                 affinity_deadline = Instant::now();
-                cache.force_affinity = false;
+                if !cache.cache.sync_pending() {
+                    cache.force_affinity = false;
+                }
             }
             thread::sleep(Duration::from_secs(interval));
         }
@@ -447,8 +587,11 @@ fn main() {
                 EBPF_GAVE_UP.store(true, Ordering::Relaxed);
             }
             ebpf_state = None;
+            pending_events.clear();
+            rescan_deadlines.clear();
             let cache = proc_state.get_or_insert_with(ProcScanState::new);
             cache.scan_all_proc = true;
+            cache.scan_forced = true;
             cache.last_proc_count = 0;
             cache.force_affinity = true;
             affinity_deadline = Instant::now();

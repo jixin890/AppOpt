@@ -463,15 +463,35 @@ fn apply_with_retry(name: &str, on: bool) {
     }
 }
 
-/// 开机延迟 apply：joyose/irqbalance 延迟 5 秒，ksud 延迟 10 秒（与脚本约定一致）；
-/// 每项失败重试退避见 apply_with_retry
+/// /proc/uptime 首字段（秒）。解析失败返回 None 按非开机窗口处理。
+fn parse_uptime_secs(text: &str) -> Option<f64> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
+fn boot_window() -> bool {
+    // 守护在 boot_completed 后启动，此时 uptime 通常 <180 秒，
+    // 用户正在解锁/桌面刚稳定；手动重启守护时 uptime 已远超，
+    // 不额外延迟功能恢复
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|t| parse_uptime_secs(&t))
+        .is_some_and(|up| up < 180.0)
+}
+
+/// 开机延迟 apply：开机窗口内 oiface 推迟到守护启动后约 20 秒、
+/// Joyose 约 30 秒（旧版 oiface 5 秒即动系统调度服务、Joyose
+/// 20 秒禁用调度组件，正撞解锁/桌面稳定期）；非开机窗口
+/// （手动重启）保持原 5/20 秒。ksud/irqbalance 随后，
+/// irqbalance 延迟复查一次防服务后启动重新均衡。
 pub fn apply_saved_guards() {
-    std::thread::sleep(Duration::from_secs(5));
+    let boot = boot_window();
+    std::thread::sleep(Duration::from_secs(if boot { 20 } else { 5 }));
     match OIFACE_SET.load(Ordering::Relaxed) {
         1 => apply_with_retry("oiface", true),
         2 => apply_with_retry("oiface", false),
         _ => {}
     }
+    std::thread::sleep(Duration::from_secs(if boot { 10 } else { 15 }));
     if JOYOSE_GUARD.load(Ordering::Relaxed) {
         apply_with_retry("joyose", true);
     }
@@ -528,6 +548,13 @@ mod tests {
             script_error("error=failed feature=irqbalance detail=pin_failed_rolled_back pinned=0 skipped=3"),
             "中断一个都没固定上，已恢复 irqbalance 服务"
         );
+    }
+
+    #[test]
+    fn parse_uptime_first_field() {
+        assert_eq!(parse_uptime_secs("123.45 678.90\n"), Some(123.45));
+        assert_eq!(parse_uptime_secs(""), None);
+        assert_eq!(parse_uptime_secs("abc def"), None);
     }
 
     #[test]
