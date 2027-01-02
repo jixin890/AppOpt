@@ -79,12 +79,29 @@ proc_starttime_of() {
 	for _f in $_rest; do _n=$((_n+1)); [ "$_n" = "20" ] && { echo "$_f"; return; }; done
 	echo ""
 }
+proc_is_zombie() {
+	_st=""; IFS= read -r _st < "/proc/$1/stat" 2>/dev/null || return 1
+	_rest="${_st##*) }"
+	[ "${_rest%% *}" = "Z" ]
+}
+# 外部命令限时：pm/dumpsys/rmmod/resetprop 卡在 binder/内核时，
+# 无限等会耗尽守护 60 秒超时；守护杀掉本脚本后子进程变孤儿继续
+# 跑、锁被夺后下一条命令与它并发。限时杀子进程并如实报失败。
+run_bounded() {
+	_secs="$1"; shift
+	if command -v timeout >/dev/null 2>&1; then
+		timeout -k 2 "$_secs" "$@"
+	else
+		"$@"
+	fi
+}
+getprop_bounded() { run_bounded 2 getprop "$1" 2>/dev/null; }
 lock_owner_alive() {
 	# $1=owner串 pid 或 pid-starttime；pid 复用（starttime 不符）视为已死
 	_lpid="${1%%-*}"; _lstart=""
 	case "$1" in *-*) _lstart="${1#*-}" ;; esac
 	case "$_lpid" in ''|*[!0-9]*) return 1 ;; esac
-	[ -d "/proc/$_lpid" ] || return 1
+	{ [ ! -d "/proc/$_lpid" ] || proc_is_zombie "$_lpid"; } && return 1
 	[ -z "$_lstart" ] && return 0
 	[ "$(proc_starttime_of "$_lpid")" = "$_lstart" ]
 }
@@ -105,21 +122,21 @@ brand_group() {
 	if ! command -v getprop >/dev/null 2>&1; then
 		BRAND_GROUP="unknown"; return
 	fi
-	_hay="$(getprop ro.product.brand 2>/dev/null) $(getprop ro.product.manufacturer 2>/dev/null) $(getprop ro.product.vendor.brand 2>/dev/null) $(getprop ro.product.vendor.manufacturer 2>/dev/null) $(getprop ro.product.odm.brand 2>/dev/null) $(getprop ro.product.odm.manufacturer 2>/dev/null)"
+	_hay="$(getprop_bounded ro.product.brand 2>/dev/null) $(getprop_bounded ro.product.manufacturer 2>/dev/null) $(getprop_bounded ro.product.vendor.brand 2>/dev/null) $(getprop_bounded ro.product.vendor.manufacturer 2>/dev/null) $(getprop_bounded ro.product.odm.brand 2>/dev/null) $(getprop_bounded ro.product.odm.manufacturer 2>/dev/null)"
 	_hay="$(printf '%s' "$_hay" | tr '[:upper:]' '[:lower:]')"
 	case "$_hay" in
 		*oppo*|*oneplus*|*realme*) BRAND_GROUP="oppo"; return ;;
 		*xiaomi*|*redmi*|*poco*) BRAND_GROUP="xiaomi"; return ;;
 	esac
 	# 刷机包/GSI 可能改写 brand，用系统只读属性兜底
-	if [ -n "$(getprop ro.build.version.oplusrom.display 2>/dev/null)" ] || \
-	   [ -n "$(getprop ro.build.version.oplusrom 2>/dev/null)" ] || \
-	   [ -n "$(getprop ro.oplus.version 2>/dev/null)" ] || \
-	   [ -n "$(getprop ro.oplus.image.my_bigball.version 2>/dev/null)" ]; then
+	if [ -n "$(getprop_bounded ro.build.version.oplusrom.display 2>/dev/null)" ] || \
+	   [ -n "$(getprop_bounded ro.build.version.oplusrom 2>/dev/null)" ] || \
+	   [ -n "$(getprop_bounded ro.oplus.version 2>/dev/null)" ] || \
+	   [ -n "$(getprop_bounded ro.oplus.image.my_bigball.version 2>/dev/null)" ]; then
 		BRAND_GROUP="oppo"; return
 	fi
-	if [ -n "$(getprop ro.miui.ui.version.name 2>/dev/null)" ] || \
-	   [ -n "$(getprop ro.miui.version 2>/dev/null)" ]; then
+	if [ -n "$(getprop_bounded ro.miui.ui.version.name 2>/dev/null)" ] || \
+	   [ -n "$(getprop_bounded ro.miui.version 2>/dev/null)" ]; then
 		BRAND_GROUP="xiaomi"; return
 	fi
 	BRAND_GROUP="other"
@@ -131,7 +148,7 @@ soc_group() {
 	if ! command -v getprop >/dev/null 2>&1; then
 		SOC_GROUP="unknown"; return
 	fi
-	_hay=" $(getprop ro.soc.manufacturer 2>/dev/null) $(getprop ro.board.platform 2>/dev/null) $(getprop ro.hardware 2>/dev/null) $(getprop ro.soc.model 2>/dev/null) "
+	_hay=" $(getprop_bounded ro.soc.manufacturer 2>/dev/null) $(getprop_bounded ro.board.platform 2>/dev/null) $(getprop_bounded ro.hardware 2>/dev/null) $(getprop_bounded ro.soc.model 2>/dev/null) "
 	_hay="$(printf '%s' "$_hay" | tr '[:upper:]' '[:lower:]')"
 	case "$_hay" in
 		*mediatek*|*dimensity*|*" mt"[0-9]*) SOC_GROUP="mediatek"; return ;;
@@ -164,11 +181,15 @@ steal_lock() {
 }
 # 建锁后写 owner 并回读校验：夺锁竞态下 owner 文件可能被
 # 另一方改写，回读不符说明没真正持锁，必须重试不能进临界区
+MY_LOCK_OWNER=""
 lock_try_create() {
 	mkdir "$LOCK_DIR" 2>/dev/null || return 1
-	_my_owner="$$-$(proc_starttime_of $$)"
-	echo "$_my_owner" > "${LOCK_DIR}/pid" 2>/dev/null
-	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$_my_owner" ]
+	MY_LOCK_OWNER="$$-$(proc_starttime_of $$)"
+	if ! echo "$MY_LOCK_OWNER" > "${LOCK_DIR}/pid" 2>/dev/null; then
+		rmdir "$LOCK_DIR" 2>/dev/null
+		return 1
+	fi
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$MY_LOCK_OWNER" ]
 }
 acquire_lock() {
 	_tries=0
@@ -191,30 +212,25 @@ acquire_lock() {
 	done
 }
 release_lock() {
-	# mv 搬走再验 owner，防校验与删除之间锁被夺重建时误删新锁
-	_trash="${LOCK_DIR}.rel.$$"
-	rm -rf "$_trash" 2>/dev/null
-	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 0
-	case "$(cat "${_trash}/pid" 2>/dev/null)" in
-		"$$"|"$$-"*) rm -rf "$_trash" 2>/dev/null ;;
-		*)
-			[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
-			rm -rf "$_trash" 2>/dev/null
-			;;
-	esac
+	# 只释放自己持有的锁（见 service.sh 同名函数注释）：旧版
+	# 无条件 mv 搬走锁目录，重复释放/未持锁释放会搬走别人新锁
+	[ "${LOCK_HELD:-0}" = "1" ] || return 0
+	LOCK_HELD=0
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$MY_LOCK_OWNER" ] || return 0
+	rm -f "${LOCK_DIR}/pid" 2>/dev/null
+	rmdir "$LOCK_DIR" 2>/dev/null
 }
 LOCK_HELD=0
 lock_or_err() {
 	# $1=feature $2=check_blocked 时锁后复查禁用（等锁期间模块
 	# 可能被禁用/待卸载，锁前检查挡不住；restore 不传此参）
 	if acquire_lock; then
+		LOCK_HELD=1
 		if [ "$2" = "check_blocked" ] && module_blocked; then
 			release_lock
-			LOCK_HELD=0
 			err blocked "$1" "module_disabled_or_remove"
 			return 1
 		fi
-		LOCK_HELD=1
 		trap release_lock EXIT
 		trap 'exit 130' INT
 		trap 'exit 143' TERM
@@ -228,37 +244,37 @@ module_blocked() {
 
 # ---------- oiface（仅 OPPO/一加/真我） ----------
 oiface_supported() {
-	[ -n "$(getprop persist.sys.oiface.enable 2>/dev/null)" ] && return 0
-	[ -n "$(getprop init.svc.oiface 2>/dev/null)" ] && return 0
-	[ -n "$(getprop init.svc.vendor.oiface 2>/dev/null)" ] && return 0
+	[ -n "$(getprop_bounded persist.sys.oiface.enable 2>/dev/null)" ] && return 0
+	[ -n "$(getprop_bounded init.svc.oiface 2>/dev/null)" ] && return 0
+	[ -n "$(getprop_bounded init.svc.vendor.oiface 2>/dev/null)" ] && return 0
 	[ -x /system/bin/oiface ] && return 0
 	[ -x /vendor/bin/oiface ] && return 0
 	return 1
 }
 oiface_svc_name() {
-	if [ -n "$(getprop init.svc.oiface 2>/dev/null)" ]; then printf 'oiface'
-	elif [ -n "$(getprop init.svc.vendor.oiface 2>/dev/null)" ]; then printf 'vendor.oiface'
+	if [ -n "$(getprop_bounded init.svc.oiface 2>/dev/null)" ]; then printf 'oiface'
+	elif [ -n "$(getprop_bounded init.svc.vendor.oiface 2>/dev/null)" ]; then printf 'vendor.oiface'
 	else printf 'oiface'; fi
 }
 oiface_svc_state() {
-	_s1="$(getprop init.svc.oiface 2>/dev/null)"
-	_s2="$(getprop init.svc.vendor.oiface 2>/dev/null)"
+	_s1="$(getprop_bounded init.svc.oiface 2>/dev/null)"
+	_s2="$(getprop_bounded init.svc.vendor.oiface 2>/dev/null)"
 	if [ "$_s1" = "running" ] || [ "$_s2" = "running" ]; then printf 'running'
 	elif [ -n "$_s1" ]; then printf '%s' "$_s1"
 	elif [ -n "$_s2" ]; then printf '%s' "$_s2"
 	else printf 'unknown'; fi
 }
 oiface_svc_known() {
-	[ -n "$(getprop init.svc.oiface 2>/dev/null)" ] || \
-	[ -n "$(getprop init.svc.vendor.oiface 2>/dev/null)" ]
+	[ -n "$(getprop_bounded init.svc.oiface 2>/dev/null)" ] || \
+	[ -n "$(getprop_bounded init.svc.vendor.oiface 2>/dev/null)" ]
 }
-oiface_prop() { getprop persist.sys.oiface.enable 2>/dev/null; }
+oiface_prop() { getprop_bounded persist.sys.oiface.enable 2>/dev/null; }
 oiface_prop_on() { case "$(oiface_prop)" in 1|2) return 0 ;; *) return 1 ;; esac; }
 oiface_running() {
-	pgrep -x oiface >/dev/null 2>&1 && return 0
-	[ -n "$(pidof oiface 2>/dev/null)" ] && return 0
+	run_bounded 2 pgrep -x oiface >/dev/null 2>&1 && return 0
+	[ -n "$(run_bounded 2 pidof oiface 2>/dev/null)" ] && return 0
 	# 锚定路径结尾：oiface 后必须是空白或行尾，防误认 oiface-helper 等
-	pgrep -f "/(system_ext|system|vendor|odm|product)/bin/oiface([[:space:]]|$)" >/dev/null 2>&1 && return 0
+	run_bounded 2 pgrep -f "/(system_ext|system|vendor|odm|product)/bin/oiface([[:space:]]|$)" >/dev/null 2>&1 && return 0
 	[ "$(oiface_svc_state)" = "running" ] && return 0
 	return 1
 }
@@ -266,15 +282,15 @@ oiface_running() {
 # $1=目标值（空串=删除属性，恢复原本无此属性的状态）
 oiface_write_prop() {
 	if [ -z "$1" ]; then
-		resetprop --delete persist.sys.oiface.enable 2>/dev/null
+		run_bounded 5 resetprop --delete persist.sys.oiface.enable 2>/dev/null
 		[ -z "$(oiface_prop)" ] && return 0
-		setprop persist.sys.oiface.enable "" 2>/dev/null
+		run_bounded 5 setprop persist.sys.oiface.enable "" 2>/dev/null
 		[ -z "$(oiface_prop)" ]
 		return
 	fi
-	resetprop persist.sys.oiface.enable "$1" 2>/dev/null
+	run_bounded 5 resetprop persist.sys.oiface.enable "$1" 2>/dev/null
 	[ "$(oiface_prop)" = "$1" ] && return 0
-	setprop persist.sys.oiface.enable "$1" 2>/dev/null
+	run_bounded 5 setprop persist.sys.oiface.enable "$1" 2>/dev/null
 	[ "$(oiface_prop)" = "$1" ]
 }
 # $1=on|off；on 先写 2 精确回读，不成再写 1
@@ -289,9 +305,9 @@ oiface_set_prop() {
 oiface_ctl() {
 	# $1=start|stop $2=服务名
 	if [ "$1" = "start" ]; then
-		start "$2" 2>/dev/null || setprop ctl.start "$2" 2>/dev/null
+		run_bounded 5 start "$2" 2>/dev/null || run_bounded 5 setprop ctl.start "$2" 2>/dev/null
 	else
-		stop "$2" 2>/dev/null || setprop ctl.stop "$2" 2>/dev/null
+		run_bounded 5 stop "$2" 2>/dev/null || run_bounded 5 setprop ctl.stop "$2" 2>/dev/null
 	fi
 }
 # 回滚到操作前状态：prop 精确恢复原值（空/0/1/2），服务恢复原运行状态。
@@ -419,7 +435,7 @@ joyose_comp_state() {
 	# disabled / enabled / absent / unknown。
 	# dumpsys 出错（服务找不到/权限/异常/空输出/无包头）一律 unknown，
 	# 不能误判 enabled（假装未防护）或 absent（假装不支持）。
-	_out="$(dumpsys package com.xiaomi.joyose 2>&1)"
+	_out="$(run_bounded 10 dumpsys package com.xiaomi.joyose 2>&1)"
 	_rc=$?
 	case "$_out" in
 		*"Unable to find package"*) printf 'absent'; return ;;
@@ -427,7 +443,11 @@ joyose_comp_state() {
 	if [ "$_rc" -ne 0 ] || [ -z "$_out" ]; then
 		printf 'unknown'; return
 	fi
+	# 错误词只在无包头时才判 unknown：dumpsys 全文含 Exception/
+	# Failed to 等词（权限名/查询段）时旧版误判 unknown 致开关
+	# 永远开不起来（小米真机 dumpsys_unknown）
 	case "$_out" in
+		*"Package [com.xiaomi.joyose]"*) ;;
 		*"Can't find service"*|*"Permission Denial"*|*Exception*|\
 		*"Error while"*|*"Failed to"*|*"error:"*)
 			printf 'unknown'; return ;;
@@ -443,11 +463,23 @@ joyose_comp_state() {
 			print (pkg ? "enabled" : "unknown")
 		}
 	')"
+	if [ "${_st:-unknown}" = "unknown" ]; then
+		# dumpsys 不可信时回退读 package-restrictions.xml 的
+		# disabled-components（pm disable 的落盘处）
+		for _xml in /data/system/users/0/package-restrictions.xml \
+			/data/system/users/*/package-restrictions.xml; do
+			[ -r "$_xml" ] || continue
+			if grep -q 'com.xiaomi.joyose.JoyoseJobScheduleService' "$_xml" 2>/dev/null; then
+				printf 'disabled'; return
+			fi
+			printf 'enabled'; return
+		done
+	fi
 	printf '%s' "${_st:-unknown}"
 }
 joyose_pm() {
 	# $1=disable|enable；pm 退出码不可靠，以输出 new state 为准
-	_out="$(pm "$1" --user 0 "$JOYOSE_COMP" 2>&1)"
+	_out="$(run_bounded 15 pm "$1" --user 0 "$JOYOSE_COMP" 2>&1)"
 	_rc=$?
 	log_msg "joyose pm $1 rc=${_rc} ${_out}"
 	case "$_out" in
@@ -465,7 +497,7 @@ joyose_status() {
 		disabled) _guard=on; _sup=1; _reason=ok ;;
 		enabled) _guard=off; _sup=1; _reason=ok ;;
 		absent) _guard=off; _sup=0; _reason=absent ;;
-		*) _guard=unknown; _sup=0; _reason=unknown ;;
+		*) _guard=unknown; _sup=1; _reason=unknown ;;
 	esac
 	if [ "$BRAND_GROUP" != "xiaomi" ]; then
 		_sup=0
@@ -474,7 +506,8 @@ joyose_status() {
 	printf 'joyose supported=%s brand=%s guard=%s component=%s reason=%s\n' \
 		"$_sup" "$BRAND_GROUP" "$_guard" "$_comp" "$_reason"
 	# 本品牌探测未知如实报失败；非本品牌不因无关探测失败报错
-	[ "$BRAND_GROUP" = "xiaomi" ] && [ "$_comp" = "unknown" ] && return 1
+	# 小米探测未知不报失败锁死卡片：开关仍可点，set 时以 pm
+	# 输出 new state 为准（见 joyose_set）
 	[ "$BRAND_GROUP" = "unknown" ] && return 1
 	return 0
 }
@@ -487,11 +520,12 @@ joyose_set() {
 		fi
 		case "$(joyose_comp_state)" in
 			absent) err unsupported joyose "package_absent"; return 1 ;;
-			unknown) err failed joyose "dumpsys_unknown"; return 1 ;;
 		esac
+		# unknown 不再拦截：pm 输出 new state: disabled 即真生效，
+		# 回读 unknown 时以 pm 为准不假报失败
 		joyose_pm disable || return 1
 		_comp="$(joyose_comp_state)"
-		if [ "$_comp" != "disabled" ]; then
+		if [ "$_comp" != "disabled" ] && [ "$_comp" != "unknown" ]; then
 			err failed joyose "readback_component=${_comp}"; return 1
 		fi
 		joyose_status; return 0
@@ -500,11 +534,10 @@ joyose_set() {
 	# 探测未知不能假装已恢复
 	case "$(joyose_comp_state)" in
 		absent|enabled) joyose_status; return 0 ;;
-		unknown) err failed joyose "dumpsys_unknown"; return 1 ;;
 	esac
 	joyose_pm enable || return 1
 	_comp="$(joyose_comp_state)"
-	if [ "$_comp" != "enabled" ]; then
+	if [ "$_comp" != "enabled" ] && [ "$_comp" != "unknown" ]; then
 		err failed joyose "readback_component=${_comp}"; return 1
 	fi
 	joyose_status
@@ -516,7 +549,7 @@ joyose_set() {
 irq_svcs() {
 	_list=""
 	for _s in msm_irqbalance vendor.msm_irqbalance irqbalance vendor.irqbalance; do
-		if [ -n "$(getprop "init.svc.$_s" 2>/dev/null)" ]; then
+		if [ -n "$(getprop_bounded "init.svc.$_s" 2>/dev/null)" ]; then
 			_list="${_list:+$_list }$_s"
 		fi
 	done
@@ -531,7 +564,7 @@ irq_state() {
 	# $1=服务名；running/restarting/stopped/absent/其它原样（去空格）
 	# restarting 是过渡态，绝不能当 stopped（服务马上会回来均衡）
 	[ -n "$1" ] || { printf 'absent'; return; }
-	_st="$(getprop "init.svc.$1" 2>/dev/null)"
+	_st="$(getprop_bounded "init.svc.$1" 2>/dev/null)"
 	case "$_st" in
 		"") printf 'absent' ;;
 		running|restarting|stopped) printf '%s' "$_st" ;;
@@ -557,7 +590,7 @@ irq_agg_state() {
 irq_svc_ctl() {
 	# $1=stop|start $2=服务名，轮询确认约 2 秒；
 	# restarting 不算达成，中途重发一次 ctl 指令
-	setprop "ctl.$1" "$2" 2>/dev/null
+	run_bounded 5 setprop "ctl.$1" "$2" 2>/dev/null
 	_want="stopped"; [ "$1" = "start" ] && _want="running"
 	_i=0
 	while [ "$_i" -lt 20 ]; do
@@ -565,7 +598,7 @@ irq_svc_ctl() {
 		[ "$_st" = "$_want" ] && return 0
 		# stop 时服务消失（absent）即已不在运行，算达成
 		[ "$1" = "stop" ] && [ "$_st" = "absent" ] && return 0
-		[ "$_i" = "10" ] && setprop "ctl.$1" "$2" 2>/dev/null
+		[ "$_i" = "10" ] && run_bounded 5 setprop "ctl.$1" "$2" 2>/dev/null
 		sleep 0.1 2>/dev/null || sleep 1
 		_i=$((_i + 1))
 	done
@@ -603,6 +636,8 @@ expand_cpu_list() {
 			*-*) _lo="${_tok%%-*}"; _hi="${_tok#*-}"
 				case "$_lo$_hi" in ''|*[!0-9]*) return 1 ;; esac
 				[ "$_hi" -ge "$_lo" ] || return 1
+				# 损坏的拓扑/回读给出 0-999999 时逐个展开会卡死开关
+				[ "$_hi" -le 1023 ] || return 1
 				_c="$_lo"
 				while [ "$_c" -le "$_hi" ]; do
 					_out="${_out:+$_out }$_c"; _c=$((_c + 1))
@@ -666,7 +701,8 @@ irq_affinity_in_ecore() {
 		case "$_tok" in
 			*-*) _lo="${_tok%%-*}"; _hi="${_tok#*-}"
 				case "$_lo$_hi" in ''|*[!0-9]*) return 1 ;; esac
-				_c="$_lo"
+			[ "$_hi" -le 1023 ] && [ "$_hi" -ge "$_lo" ] || return 1
+			_c="$_lo"
 				while [ "$_c" -le "$_hi" ]; do _allowed="${_allowed}${_c} "; _c=$((_c + 1)); done ;;
 			''|*[!0-9]*) return 1 ;;
 			*) _allowed="${_allowed}${_tok} " ;;
@@ -681,7 +717,8 @@ irq_affinity_in_ecore() {
 		case "$_tok" in
 			*-*) _lo="${_tok%%-*}"; _hi="${_tok#*-}"
 				case "$_lo$_hi" in ''|*[!0-9]*) return 1 ;; esac
-				_c="$_lo"
+			[ "$_hi" -le 1023 ] && [ "$_hi" -ge "$_lo" ] || return 1
+			_c="$_lo"
 				while [ "$_c" -le "$_hi" ]; do
 					case "$_allowed" in *" $_c "*) ;; *) return 1 ;; esac
 					_c=$((_c + 1))
@@ -967,7 +1004,7 @@ ksud_set() {
 	_fail=0
 	for _m in oplus_secure_guard_new oplus_secure_common; do
 		[ "$(ksud_mod_state "$_m")" = "absent" ] && continue
-		rmmod "$_m" 2>/dev/null
+		run_bounded 10 rmmod "$_m" 2>/dev/null
 		_i=0
 		while [ "$_i" -lt 5 ] && [ "$(ksud_mod_state "$_m")" != "absent" ]; do
 			sleep 0.2 2>/dev/null || sleep 1
@@ -975,7 +1012,7 @@ ksud_set() {
 		done
 		if [ "$(ksud_mod_state "$_m")" != "absent" ]; then
 			# 第二次 rmmod 后同样轮询确认，不能立即判失败/成功
-			rmmod "$_m" 2>/dev/null
+			run_bounded 10 rmmod "$_m" 2>/dev/null
 			_i=0
 			while [ "$_i" -lt 5 ] && [ "$(ksud_mod_state "$_m")" != "absent" ]; do
 				sleep 0.2 2>/dev/null || sleep 1
@@ -998,13 +1035,13 @@ CLOUD_TARGETS="com.oplus.pantanal.ums com.oplus.metis com.oplus.aiwidgets com.op
 cloud_clean_pkg() {
 	# $1=包名 $2=1 时先还原系统更新（游戏助手）；输出一行结果，成功返回 0
 	_pkg="$1"
-	if ! pm path "$_pkg" 2>/dev/null | grep -q '^package:'; then
+	if ! run_bounded 10 pm path "$_pkg" 2>/dev/null | grep -q '^package:'; then
 		printf 'cloudclean pkg=%s result=absent\n' "$_pkg"
 		return 2
 	fi
 	_updated=0
 	if [ "$2" = "1" ]; then
-		_uo="$(pm uninstall-system-updates "$_pkg" 2>&1)"
+		_uo="$(run_bounded 15 pm uninstall-system-updates "$_pkg" 2>&1)"
 		case "$_uo" in
 			*Success*) _updated=1 ;;
 			*)
@@ -1014,7 +1051,7 @@ cloud_clean_pkg() {
 				;;
 		esac
 	fi
-	_out="$(pm clear "$_pkg" 2>&1)"
+	_out="$(run_bounded 15 pm clear "$_pkg" 2>&1)"
 	case "$_out" in
 		*Success*)
 			if [ "$_updated" = "failed" ]; then
@@ -1051,7 +1088,16 @@ cloudclean_cmd() {
 		err failed cloudclean "pm_unknown"; return 1
 	fi
 	_done=0; _failed=0; _total=0
+	_cc_start="$(date +%s 2>/dev/null)"; case "$_cc_start" in ''|*[!0-9]*) _cc_start=0 ;; esac
 	for _pkg in $CLOUD_TARGETS; do
+		# 总时限：逐包 pm 都慢时不能耗尽守护 60 秒超时被杀，
+		# 剩余包如实计 failed 而不是陪卡到被杀后状态不明
+		_cc_now="$(date +%s 2>/dev/null)"; case "$_cc_now" in ''|*[!0-9]*) _cc_now="$_cc_start" ;; esac
+		if [ "$_cc_start" -gt 0 ] && [ $((_cc_now - _cc_start)) -ge 40 ]; then
+			_total=$((_total + 1)); _failed=$((_failed + 1))
+			printf 'cloudclean pkg=%s result=timeout\n' "$_pkg"
+			continue
+		fi
 		_total=$((_total + 1))
 		cloud_clean_pkg "$_pkg" 0
 		case "$?" in
@@ -1182,6 +1228,7 @@ case "$cmd" in
 		brand_group; soc_group
 		printf 'brand=%s\nsoc=%s\n' "$BRAND_GROUP" "$SOC_GROUP"
 		[ "$BRAND_GROUP" = "unknown" ] && exit 1
+		exit 0
 		;;
 	status)
 		[ $# -gt 0 ] && { usage; exit 2; }
