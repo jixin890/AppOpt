@@ -414,11 +414,7 @@ pub fn heal_base_cpuset(topo: &CpuTopology) -> bool {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let last = LAST_HEAL_MS.load(std::sync::atomic::Ordering::Relaxed);
-        if now_ms.saturating_sub(last) < 2000
-            && LAST_HEAL_MS
-                .compare_exchange(last, last, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
-                .is_ok()
-        {
+        if last != 0 && now_ms.saturating_sub(last) < 2000 {
             return true;
         }
         LAST_HEAL_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);

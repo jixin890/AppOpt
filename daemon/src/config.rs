@@ -28,14 +28,30 @@ static GAMELIST: std::sync::LazyLock<Mutex<(i64, Arc<HashSet<String>>)>> =
     std::sync::LazyLock::new(|| Mutex::new((-1, Arc::new(HashSet::new()))));
 
 pub fn game_pkgs() -> Arc<HashSet<String>> {
-    let mtime = fs::metadata("./gamelist.prop")
+    // 2 秒 TTL：is_game_pkg 在每线程 task_apply/周期同步都调
+    // 本函数，旧实现每次都 metadata("./gamelist.prop")，
+    // 数千线程一轮就是数千次文件系统调用。名单编辑最多
+    // 迟滞 2 秒生效。
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now_ms.saturating_sub(LAST_CHECK_MS.load(Ordering::Relaxed)) < 2000 {
+        return lock_ignore_poison(&GAMELIST).1.clone();
+    }
+    LAST_CHECK_MS.store(now_ms, Ordering::Relaxed);
+    let gamelist_path = module_dir()
+        .map(|d| d.join("gamelist.prop"))
+        .unwrap_or_else(|| PathBuf::from("./gamelist.prop"));
+    let mtime = fs::metadata(&gamelist_path)
         .and_then(|m| m.modified())
         .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("mtime")))
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(-2);
     let mut guard = lock_ignore_poison(&GAMELIST);
     if guard.0 != mtime {
-        let pkgs = fs::read_to_string("./gamelist.prop")
+        let pkgs = fs::read_to_string(&gamelist_path)
             .map(|text| {
                 text.strip_prefix('\u{feff}').unwrap_or(&text).lines()
                     .map(|l| strip_comment(l.trim()).trim().to_string())
@@ -64,9 +80,19 @@ pub fn is_engine_thread(comm: &str) -> bool {
     ) || comm.starts_with("Unity")
 }
 
+/// 名单命中：精确相等，或条目以 '.' 结尾且包名以其为前缀
+/// （gamelist 头注释承诺的前缀语义；补点边界防 com.Yostar
+/// 误伤 com.YostarXYZ）。旧实现只精确匹配，前缀行全是死行。
+pub fn gamelist_match(pkgs: &HashSet<String>, pkg: &str) -> bool {
+    (pkgs.contains(pkg) && !pkg.ends_with('.'))
+        || pkgs
+            .iter()
+            .any(|e| e.ends_with('.') && pkg.len() > e.len() && pkg.starts_with(e.as_str()))
+}
+
 /// 是否游戏包：名单命中或当前线程为引擎线程
 pub fn is_game_pkg(pkg: &str, comm: &str) -> bool {
-    is_engine_thread(comm) || game_pkgs().contains(pkg)
+    is_engine_thread(comm) || gamelist_match(&game_pkgs(), pkg)
 }
 
 /// 规则修饰符：`hp-core;独占;nice=-20` / `p-core;选举` / `e-core;隔离;rt=10`
@@ -628,6 +654,7 @@ pub fn parse_outer(p: &str) -> OuterLine<'_> {
 
 fn add_rule(
     rules: &mut Vec<AffinityRule>,
+    index: &mut HashMap<String, Vec<usize>>,
     topo: &CpuTopology,
     pkg: &str,
     thread: &str,
@@ -653,13 +680,19 @@ fn add_rule(
     } else {
         String::new()
     };
-    // 同 LHS（包名+线程名）重复规则后写覆盖，不累加
-    if let Some(old) = rules.iter_mut().find(|r| r.pkg == pkg && r.thread == thread) {
-        old.cpus = set;
-        old.cpuset_dir = cpuset_dir;
-        old.mods = mods;
-        return true;
+    // 同 LHS（包名+线程名）重复规则后写覆盖，不累加。
+    // 经包名索引只在本包规则内找：旧实现每条规则全表线性
+    // 扫描，7500+ 条规则解析是 O(n²) 数千万次字符串比较，
+    // 初始加载与每次热重载都白烧一截 CPU（开机正撞桌面）
+    if let Some(idxs) = index.get(pkg) {
+        if let Some(&i) = idxs.iter().find(|&&i| rules[i].thread == thread) {
+            rules[i].cpus = set;
+            rules[i].cpuset_dir = cpuset_dir;
+            rules[i].mods = mods;
+            return true;
+        }
     }
+    index.entry(pkg.to_string()).or_default().push(rules.len());
     rules.push(AffinityRule {
         pkg: pkg.to_string(),
         thread: thread.to_string(),
@@ -731,6 +764,7 @@ pub fn load_config_detailed(
     let content = content.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(content);
 
     let mut rules: Vec<AffinityRule> = Vec::new();
+    let mut rule_index: HashMap<String, Vec<usize>> = HashMap::new();
     let mut names: HashMap<String, String> = HashMap::new();
     let mut pending_name: Option<String> = None;
     let mut fail_cnt: usize = 0;
@@ -765,7 +799,7 @@ pub fn load_config_detailed(
             }
             match split_rule_line(p) {
                 Some((thread, cpus, closed)) => {
-                    if add_rule(&mut rules, topo, &cur_pkg, thread, cpus) {
+                    if add_rule(&mut rules, &mut rule_index, topo, &cur_pkg, thread, cpus) {
                         let pkg = cur_pkg.clone();
                         record_name(&mut names, &pkg);
                     } else {
@@ -793,7 +827,7 @@ pub fn load_config_detailed(
                     fail_cnt += 1;
                 }
                 pending_pkg.clear();
-                if add_rule(&mut rules, topo, pkg, thread, cpus) {
+                if add_rule(&mut rules, &mut rule_index, topo, pkg, thread, cpus) {
                     record_name(&mut names, pkg);
                     pending_name = None;
                 } else {
@@ -808,7 +842,7 @@ pub fn load_config_detailed(
                 if !pending_pkg.is_empty() {
                     fail_cnt += 1;
                 }
-                if add_rule(&mut rules, topo, pkg, "", cpus) {
+                if add_rule(&mut rules, &mut rule_index, topo, pkg, "", cpus) {
                     record_name(&mut names, pkg);
                     pending_name = None;
                 } else {
@@ -1232,6 +1266,17 @@ mod tests {
     use super::*;
     use crate::cpuset::CpuSet;
 
+    #[test]
+    fn gamelist_prefix_match_with_dot_boundary() {
+        let pkgs: HashSet<String> = ["com.tencent.tmgp.", "com.tencent.uc", "com.Yostar"]
+            .iter().map(|s| s.to_string()).collect();
+        assert!(gamelist_match(&pkgs, "com.tencent.tmgp.codev"));
+        assert!(gamelist_match(&pkgs, "com.tencent.uc"));
+        assert!(!gamelist_match(&pkgs, "com.tencent.tmgp."));
+        assert!(!gamelist_match(&pkgs, "com.YostarXYZ"));
+        assert!(!gamelist_match(&pkgs, "com.tencent.mm"));
+    }
+
     fn test_topo() -> CpuTopology {
         let set = |a: usize, b: usize| {
             let mut s = CpuSet::new();
@@ -1346,6 +1391,29 @@ mod tests {
             .expect("应有新配置");
         assert_eq!(cfg.rules.len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_rule_last_write_wins() {
+        let topo = test_topo();
+        let dir = std::env::temp_dir().join(format!("appopt_cfg_dup_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("dup.conf");
+        fs::write(
+            &f,
+            "com.example=0-3\ncom.example=4-5\ncom.example {\n RenderThread=6-7\n RenderThread=0-1\n}\ncom.other=0-1\n",
+        )
+        .unwrap();
+        let mut mtime = -1;
+        let cfg = load_config_detailed(f.to_str().unwrap(), &topo, &mut mtime)
+            .expect("应加载")
+            .expect("应有新配置");
+        assert_eq!(cfg.rules.len(), 3);
+        let pkg_rule = cfg.rules.iter().find(|r| r.pkg == "com.example" && r.thread.is_empty()).unwrap();
+        assert_eq!(pkg_rule.cpus.to_range_string(), "4-5");
+        let thr_rule = cfg.rules.iter().find(|r| r.thread == "RenderThread").unwrap();
+        assert_eq!(thr_rule.cpus.to_range_string(), "0-1");
         let _ = fs::remove_dir_all(&dir);
     }
 

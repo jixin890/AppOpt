@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::apply_affinity::{affinity_set, tid_starttime, AffinityOutcome};
+use crate::apply_affinity::{affinity_restore, affinity_set, tid_starttime, AffinityOutcome};
 use crate::config::{is_game_pkg, AppConfig, RuleMods, RUN_MODE_ASOUL};
 use std::sync::atomic::Ordering;
 use crate::cpuset::CpuSet;
@@ -15,12 +15,20 @@ pub struct TaskEntry {
     pub is_thread_rule: bool,
     pub applied_nice: Option<i32>,
     pub applied_rt: Option<i32>,
+    /// 首次绑定前线程原 nice/RT：恢复时还原原值而非清零，
+    /// 系统线程原有 -10 等优先级不被删规则/改名抹掉
+    pub orig_nice: Option<i32>,
+    pub orig_rt: Option<i32>,
     pub prio_checked: bool,
     /// 线程启动时间（/proc/<tid>/stat field22）：tid 复用身份校验，
     /// 不符说明原线程已死、tid 被新线程占用，不得对新线程恢复/绑核
     pub starttime: Option<u64>,
     /// 周期同步计数：每 10 轮强制回读优先级，纠正外部漂移
     pub sync_ticks: u32,
+    /// 已确认真绑（Applied）且已透出给调用方维护占位：
+    /// 周期同步只在 Applied↔Clamped/Failed 状态翻转时透出
+    /// 结果，避免每轮对全部已绑线程重写/重删 APPLIED 占位
+    pub confirmed_applied: bool,
 }
 
 /// 条目身份是否仍是同一线程。starttime 未记录（读不到）时放行旧逻辑；
@@ -30,6 +38,49 @@ pub fn entry_identity_ok(tid: i32, entry: &TaskEntry) -> bool {
         None => true,
         Some(st) => tid_starttime(tid) == Some(st),
     }
+}
+
+/// unchanged 跳过下发前回读校验：实际 affinity 必须等于
+/// 目标才可跳过。读不到（线程已死/出错）返回 false 走
+/// apply_fn，由其判定 Dead/Failed，不假报 Applied。
+fn skip_apply_verified(target: &CpuSet, actual: Option<CpuSet>) -> bool {
+    actual.is_some_and(|curr| curr == *target)
+}
+
+/// 周期同步占位透出判定：仅状态翻转时返回新 confirmed 值
+/// （调用方据此写/删 APPLIED 占位），状态未变返回 None
+/// 不透出，免每轮 map 写删。Dead 由 dead_tids 单独清理。
+fn placeholder_transition(confirmed: bool, outcome: AffinityOutcome) -> Option<bool> {
+    match outcome {
+        AffinityOutcome::Applied if !confirmed => Some(true),
+        AffinityOutcome::Clamped | AffinityOutcome::Failed if confirmed => Some(false),
+        _ => None,
+    }
+}
+
+/// 读线程当前 nice 与 RT 优先级（非 FIFO 时 rt=None）
+fn capture_priority(tid: i32) -> (Option<i32>, Option<i32>) {
+    let nice = unsafe {
+        #[cfg(target_os = "android")]
+        let errno_ptr = libc::__errno();
+        #[cfg(not(target_os = "android"))]
+        let errno_ptr = libc::__errno_location();
+        *errno_ptr = 0;
+        let v = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
+        if v == -1 && *errno_ptr != 0 { None } else { Some(v) }
+    };
+    let policy = unsafe { libc::sched_getscheduler(tid) };
+    let rt = if policy == libc::SCHED_FIFO {
+        let mut param = libc::sched_param { sched_priority: 0 };
+        if unsafe { libc::sched_getparam(tid, &mut param) } == 0 {
+            Some(param.sched_priority)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (nice, rt)
 }
 
 /// 应用 nice/rt 修饰符。
@@ -92,8 +143,15 @@ pub fn restore_entry(tid: i32, entry: &mut TaskEntry, topo: &crate::cpuset::CpuT
         return;
     }
     entry.prio_checked = false;
-    apply_priority(entry, tid, &RuleMods::default());
-    affinity_set(tid, &topo.present_cpus, "", topo);
+    let orig = RuleMods {
+        nice: entry.orig_nice,
+        rt: entry.orig_rt,
+        ..RuleMods::default()
+    };
+    apply_priority(entry, tid, &orig);
+    // 只放宽 affinity、不逃逸根组：系统组钳制即恢复 QoS
+    // （旧 affinity_set(present) 把恢复线程全移进根组）
+    affinity_restore(tid, topo);
 }
 
 /// 双模式共用进程缓存，eBPF 事件驱动增量维护，proc 模式触发全量重建
@@ -109,14 +167,6 @@ impl ProcCache {
         Self {
             tasks: HashMap::new(),
             sync_queue: Vec::new(),
-        }
-    }
-
-    /// 全量扫描前先把旧条目全部恢复默认再清缓存：
-    /// 删规则/清空/asoul 切换后旧 affinity/nice/FIFO 不残留
-    pub fn clear_and_restore(&mut self, topo: &crate::cpuset::CpuTopology) {
-        for (tid, mut entry) in self.tasks.drain() {
-            restore_entry(tid, &mut entry, topo);
         }
     }
 
@@ -184,12 +234,19 @@ impl ProcCache {
             self.task_del_restore(tid, &cfg.topo);
         }
 
-        // 已在目标 mask 不重绑（affinity_set 内亦有 getaffinity 短路）；
-        // 外部漂移由周期 affinity_sync 回读纠正，不靠事件路径
-        let unchanged = self
-            .tasks
-            .get(&tid)
-            .is_some_and(|old| old.cpus == result.cpus && old.cpuset_dir == result.cpuset_dir);
+        // 条目 mask 未变也不能直接记 Applied 跳过：旧条目可能
+        // 是假 Applied（钳制时误记）或实际 affinity 已被外部
+        // （系统移组/其它模块）改走。跳过前回读实际 affinity
+        // 与目标比对，不符真下发自愈。性能取舍：只多一次
+        // sched_getaffinity 系统调用（affinity_set 本身第一步
+        // 也是它），零 /proc 读取，已在目标核的零 /proc 优化
+        // 不变；回读相符仍跳过 apply_fn，省 eBPF 占位重写。
+        let unchanged = match self.tasks.get(&tid) {
+            Some(old) if old.cpus == result.cpus && old.cpuset_dir == result.cpuset_dir => {
+                skip_apply_verified(&result.cpus, CpuSet::get_affinity(tid))
+            }
+            _ => false,
+        };
         let mut outcome = AffinityOutcome::Applied;
         if !unchanged {
             outcome = apply_fn(tid, &result.cpus, &result.cpuset_dir);
@@ -199,7 +256,9 @@ impl ProcCache {
             }
         }
 
-        let mut entry = self.tasks.remove(&tid).unwrap_or(TaskEntry {
+        let mut entry = self.tasks.remove(&tid).unwrap_or_else(|| {
+            let (orig_nice, orig_rt) = capture_priority(tid);
+            TaskEntry {
             pid,
             pkg: pkg.to_string(),
             thread: thread_name.to_string(),
@@ -208,19 +267,44 @@ impl ProcCache {
             is_thread_rule: result.is_thread_rule,
             applied_nice: None,
             applied_rt: None,
+            orig_nice,
+            orig_rt,
             prio_checked: false,
             starttime: tid_starttime(tid),
             sync_ticks: 0,
+            confirmed_applied: false,
+            }
         });
         entry.pid = pid;
         entry.pkg = pkg.to_string();
         entry.thread = thread_name.to_string();
-        if outcome == AffinityOutcome::Applied {
-            entry.cpus = result.cpus;
-            entry.cpuset_dir = result.cpuset_dir;
+        // apply_fn 已按 outcome 维护占位（eBPF 路径），此处
+        // 同步 confirmed 标记供周期同步翻转判定
+        match outcome {
+            AffinityOutcome::Applied => {
+                entry.cpus = result.cpus;
+                entry.cpuset_dir = result.cpuset_dir;
+                // unchanged 回读跳过未走 apply_fn、占位未重写：
+                // 保留原 confirmed，原为 false 时周期同步翻转
+                // 透出补写占位，不在此误标已透出
+                if !unchanged {
+                    entry.confirmed_applied = true;
+                }
+            }
+            AffinityOutcome::Clamped => {
+                // QoS 钳制未真绑：清已应用记录（旧 mask 可能
+                // 正等于目标的假 Applied 残留），下轮扫描/
+                // 周期同步因 mask 不符重试，组变宽后真绑
+                entry.cpus = CpuSet::new();
+                entry.cpuset_dir = String::new();
+                entry.confirmed_applied = false;
+            }
+            // Failed：保留旧 mask（新条目为空集），周期同步/下轮扫描
+            // 因 mask 不符自动重试，绝不假报已应用
+            AffinityOutcome::Failed | AffinityOutcome::Dead => {
+                entry.confirmed_applied = false;
+            }
         }
-        // Failed：保留旧 mask（新条目为空集），周期同步/下轮扫描
-        // 因 mask 不符自动重试，绝不假报已应用
         entry.is_thread_rule = result.is_thread_rule;
         if entry.starttime.is_none() {
             entry.starttime = tid_starttime(tid);
@@ -230,11 +314,19 @@ impl ProcCache {
         true
     }
 
-    /// 周期重评估（选举/模式切换）并应用亲和性，
-    /// 返回 dead_tids 供 eBPF 调用方清理 APPLIED_MAP。mask 未变不重绑。
+    /// 分片同步队列是否还有未处理条目（proc 模式 force 同步
+    /// 分片推进、队列排空才清 force 标记用）
+    pub fn sync_pending(&self) -> bool {
+        !self.sync_queue.is_empty()
+    }
+
+    /// 周期重评估（选举/模式切换）并应用亲和性。返回报告供
+    /// eBPF 调用方维护 APPLIED_MAP：dead 清占位，outcomes 中
+    /// Applied 写占位、Clamped/Failed 清占位（旧实现同步直调
+    /// affinity_set 不透出结果，钳制恢复真绑后占位也不补写）。
     /// budget>0 时每轮只处理一片（分片队列轮转），全量同步不再
     /// 一次性阻塞主循环；budget=0 全量（proc 模式低频调用）。
-    pub fn affinity_sync(&mut self, cfg: &AppConfig, budget: usize) -> Vec<i32> {
+    pub fn affinity_sync(&mut self, cfg: &AppConfig, budget: usize) -> AffinitySyncReport {
         let topo = &cfg.topo;
         if self.sync_queue.is_empty() {
             self.sync_queue = self.tasks.keys().copied().collect();
@@ -242,6 +334,7 @@ impl ProcCache {
         let take = if budget == 0 { self.sync_queue.len() } else { budget.min(self.sync_queue.len()) };
         let tids: Vec<i32> = self.sync_queue.drain(..take).collect();
         let mut dead_tids = Vec::new();
+        let mut outcomes = Vec::new();
         for tid in tids {
             let Some(entry) = self.tasks.get(&tid) else { continue };
             // tid 复用：原线程已死，不对新线程绑核/恢复，清条目
@@ -261,18 +354,33 @@ impl ProcCache {
                     // 每轮都走 affinity_set：mask 已符合时内部只做
                     // 一次 getaffinity 回读短路（无 /proc 读取），
                     // 外部漂移（系统/其它模块改了 affinity）当场
-                    // 纠正；Failed 保留旧 mask 下轮重试，Dead 清理
-                    match affinity_set(tid, &result.cpus, &result.cpuset_dir, topo) {
-                        AffinityOutcome::Dead => {
-                            dead_tids.push(tid);
-                            continue;
-                        }
+                    // 纠正；Clamped 清已应用记录、Failed 保留旧
+                    // mask，均下轮重试（组变宽后真绑），Dead 清理。
+                    // Clamped 每轮只多 set+getaffinity 两次系统
+                    // 调用、无日志，不刷屏不逃逸根组。
+                    let outcome = affinity_set(tid, &result.cpus, &result.cpuset_dir, topo);
+                    if outcome == AffinityOutcome::Dead {
+                        dead_tids.push(tid);
+                        continue;
+                    }
+                    let entry = self.tasks.get_mut(&tid).unwrap();
+                    // 仅状态翻转透出占位维护，稳态零 map 写删
+                    if let Some(confirmed) =
+                        placeholder_transition(entry.confirmed_applied, outcome)
+                    {
+                        entry.confirmed_applied = confirmed;
+                        outcomes.push((tid, outcome));
+                    }
+                    match outcome {
                         AffinityOutcome::Applied => {
-                            let entry = self.tasks.get_mut(&tid).unwrap();
                             entry.cpus = result.cpus;
                             entry.cpuset_dir = result.cpuset_dir;
                         }
-                        AffinityOutcome::Failed => {}
+                        AffinityOutcome::Clamped => {
+                            entry.cpus = CpuSet::new();
+                            entry.cpuset_dir = String::new();
+                        }
+                        AffinityOutcome::Failed | AffinityOutcome::Dead => {}
                     }
                     let entry = self.tasks.get_mut(&tid).unwrap();
                     entry.sync_ticks = entry.sync_ticks.wrapping_add(1);
@@ -290,7 +398,63 @@ impl ProcCache {
         for tid in &dead_tids {
             self.task_del(*tid);
         }
-        dead_tids
+        AffinitySyncReport { dead_tids, outcomes }
     }
 
+}
+
+/// affinity_sync 结果：dead_tids 已在缓存内清理，outcomes
+/// 为本片状态翻转线程的结果（Applied 写占位、Clamped/
+/// Failed 删占位），供 eBPF 调用方同步 APPLIED_MAP。
+pub struct AffinitySyncReport {
+    pub dead_tids: Vec<i32>,
+    pub outcomes: Vec<(i32, AffinityOutcome)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(cpus: &[usize]) -> CpuSet {
+        let mut s = CpuSet::new();
+        for &c in cpus {
+            s.set(c);
+        }
+        s
+    }
+
+    #[test]
+    fn skip_apply_only_when_actual_matches_target() {
+        let target = set(&[6, 7]);
+        // 回读等于目标：可跳过下发
+        assert!(skip_apply_verified(&target, Some(set(&[6, 7]))));
+        // 假 Applied/外部漂移：实际全核或钳制子集，必须真下发
+        assert!(!skip_apply_verified(&target, Some(set(&[0, 1, 2, 3, 4, 5, 6, 7]))));
+        assert!(!skip_apply_verified(&target, Some(set(&[6]))));
+        // 读不到（已死/出错）：走 apply_fn 判定，不假报
+        assert!(!skip_apply_verified(&target, None));
+    }
+
+    #[test]
+    fn placeholder_transition_only_on_state_flip() {
+        // 钳制恢复真绑：透出补写占位
+        assert_eq!(
+            placeholder_transition(false, AffinityOutcome::Applied),
+            Some(true)
+        );
+        // 真绑后被钳制/漂移失败：透出删占位
+        assert_eq!(
+            placeholder_transition(true, AffinityOutcome::Clamped),
+            Some(false)
+        );
+        assert_eq!(
+            placeholder_transition(true, AffinityOutcome::Failed),
+            Some(false)
+        );
+        // 稳态不透出，免每轮 map 写删
+        assert_eq!(placeholder_transition(true, AffinityOutcome::Applied), None);
+        assert_eq!(placeholder_transition(false, AffinityOutcome::Clamped), None);
+        assert_eq!(placeholder_transition(false, AffinityOutcome::Failed), None);
+        assert_eq!(placeholder_transition(true, AffinityOutcome::Dead), None);
+    }
 }
