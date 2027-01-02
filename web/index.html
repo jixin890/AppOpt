@@ -306,7 +306,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
     <div class="clog-scroll">
       <div class="clog">
         <div class="clog-item">
-          <span class="clog-ver">v254 <span class="tag">最新</span></span>
+          <span class="clog-ver">v255 <span class="tag">最新</span></span>
           <div class="clog-date">2027-01-02</div>
           <ul>
             <li>底座换 Rust 原版 v2.2.6（eBPF 事件驱动 / proc 回退，原功能保留）；更新源走 Gitee，GitHub 放源码与 Releases，GPL 明文开源</li>
@@ -328,6 +328,11 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
             <li>cpuset 照原版路径：基组改回原版 /dev/cpuset/AppOpt/掩码（不再走 system-control-apps），探针/限频/亲和性逃逸保留</li>
             <li>修守护未运行（进程页开关报 8889 无响应）：守护死了看护自动拉起（退避防崩溃循环）、Web 端口绑定失败周期重试不再永久无 Web、WebUI 开关无响应先自动拉起守护再重试；v253 未发布，本版为 v254</li>
             <li>全模块审计修复：守护单实例锁防双守护、配置损坏不再退出（空配置启动+修复后热重载）、绑核失败保留旧 mask 周期重试不假报、外部改 affinity/nice 周期纠正、tid 复用身份校验不误改新线程、eBPF 漏事件周期重扫兜底、功能开关管道超时不堵死、API 参数类型严格校验、Web 请求体慢滴防护、脚本锁夺锁竞态修复、看护查 8889 归属（守护活着 Web 没监听自动重启自愈）、安装二进制原子替换、action 重启停全部守护、control 锁后复查禁用、防杀 ksud 幂等、irqbalance pin 失败回滚+开机延迟复查、卸载 cpuset 组名白名单；proc 模式假绑核修复（扫描真下发 affinity）</li>
+            <li>修高通中断均衡开不起来：部分中断不可写（per-CPU/内核托管）跳过算成功、一个都没固定上才回滚，成功提示带固定/跳过计数，失败提示改中文原因</li>
+            <li>开关响应优化：一次开关不再串行跑三遍全量状态探测（状态缓存+执行回读复用）、中断固定逐个不再 fork、提示先行复核后台</li>
+            <li>全部开关审计修复：云控单独清理参数对齐（应用增强服务/游戏助手不再报未知清理目标）、云控全未清理逐项原因透出、导入备份开关设置重读并生效、状态探测失败不再锁死卡片、开关标签按实际状态、超时对齐守护</li>
+            <li>开关二轮审计修复：守护不再只信退出码假成功、失败意图落盘供开机重试、开机 apply 失败重试；Joyose/ksud 探测未知如实报、irq 多服务全停全启与 unpin 回读、oiface 回滚完整、云控还原失败透出</li>
+            <li>修全部应用规则重载失败：暂存目录路径规范化到正式模块目录、重载不可读自动回退、错误区分透出</li>
             <li>仅 arm64 / x86_64；待真机验证</li>
           </ul>
         </div>
@@ -386,15 +391,15 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       var s = (cmd.match(/webui (\w+)/) || [])[1];
       switch (s) {
         case 'alive': return 'APPOPT_WEBUI_ALIVE\n';
-        case 'status': return ['APPOPT_STATUS ON PID=2134', 'RULES 6', 'BATTEMP 29', 'BRAND OnePlus', 'MODEL OnePlus 11', 'SOC qualcomm', 'VER 254'].join('\n') + '\n';
-        case 'brand': return ['BRAND OnePlus', 'BRAND_GROUP oppo', 'MODEL OnePlus 11', 'SOC qualcomm', 'VER 254'].join('\n') + '\n';
-        case 'homestat': return ['APPOPT_STATUS ON PID=2134', 'RULES 6', 'BATTEMP 29', 'BRAND OnePlus', 'BRAND_GROUP oppo', 'MODEL OnePlus 11', 'SOC qualcomm', 'VER 254', 'DAEMON alive', 'PID=2134', 'UPTIME=2小时13分', 'LOGSIZE=12KB', 'SCAN=3', 'KERNEL 6.1'].join('\n') + '\n';
+        case 'status': return ['APPOPT_STATUS ON PID=2134', 'RULES 6', 'BATTEMP 29', 'BRAND OnePlus', 'MODEL OnePlus 11', 'SOC qualcomm', 'VER 255'].join('\n') + '\n';
+        case 'brand': return ['BRAND OnePlus', 'BRAND_GROUP oppo', 'MODEL OnePlus 11', 'SOC qualcomm', 'VER 255'].join('\n') + '\n';
+        case 'homestat': return ['APPOPT_STATUS ON PID=2134', 'RULES 6', 'BATTEMP 29', 'BRAND OnePlus', 'BRAND_GROUP oppo', 'MODEL OnePlus 11', 'SOC qualcomm', 'VER 255', 'DAEMON alive', 'PID=2134', 'UPTIME=2小时13分', 'LOGSIZE=12KB', 'SCAN=3', 'KERNEL 6.1'].join('\n') + '\n';
         case 'rules': return MOCK_RULES;
         case 'appcls': return 'FG=com.tencent.mm\nSYS=system_server\nGAME=com.tencent.tmgp.\n';
         case 'log': return '[09-15 07:29:01] 服务启动: AppOpt\n[09-15 07:29:01] 已加载 6 条线程规则\n';
-        case 'lint': return '规则体检: 共 6 条规则 · 错误 0 · 警告 0\n✓ 全部通过, 没有发现问题\n';
+        case 'lint': return '规则体检: 共 6 条规则 · 错误 0 · 警告 0\n✓ 格式初检通过, 没有发现问题\n';
         case 'runstat': return ['DAEMON=ON', 'PID=2134', 'UPTIME=2小时13分', 'LOGSIZE=12KB', 'SCAN=3'].join('\n') + '\n';
-        case 'diag': return 'DIAG_OK:/storage/emulated/0/Download/AppOpt_diag_preview.txt\n===== AppOpt 诊断报告 =====\n生成时间: 预览模式\n模块版本: v254\n(预览 mock: 真机上将包含设备/守护/拓扑/规则体检/功能开关/配置摘要/日志摘要, 并写入 Download 后提示路径)\n';
+        case 'diag': return 'DIAG_OK:/storage/emulated/0/Download/AppOpt_diag_preview.txt\n===== AppOpt 诊断报告 =====\n生成时间: 预览模式\n模块版本: v255\n(预览 mock: 真机上将包含设备/守护/拓扑/规则体检/功能开关/配置摘要/日志摘要, 并写入 Download 后提示路径)\n';
         case 'apply': return 'APPOPT_APPLIED\n';
         case 'setrule':
           if (cmd.indexOf("'add'") !== -1) return 'OK_ADD\n';
@@ -983,7 +988,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
         return ['APPOPT_STATUS ON PID=' + (info.PID || ''), 'RULES ' + (st.rules || 0),
           'BATTEMP ' + (info.BATTEMP || ''), 'BRAND ' + (info.BRAND || feat.brand || ''),
           'BRAND_GROUP ' + (feat.brand || 'other'), 'MODEL ' + (info.MODEL || ''),
-          'SOC ' + (feat.soc || ''), 'VER 254', 'DAEMON alive', 'PID=' + (info.PID || ''),
+          'SOC ' + (feat.soc || ''), 'VER 255', 'DAEMON alive', 'PID=' + (info.PID || ''),
           'UPTIME=' + fmtUptime(st.uptime),
           'LOGSIZE=' + (info.LOGSIZE || '--'), 'SCAN=' + (st.interval || 2),
           'KERNEL ' + (info.KERNEL || ''), 'PARSEFAIL=' + (st.parse_fail || 0)
@@ -993,7 +998,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
         var f2 = await rustApi('/api/features');
         var i2 = await shellInfo();
         return ['BRAND ' + (i2.BRAND || f2.brand || ''), 'BRAND_GROUP ' + (f2.brand || 'other'),
-          'MODEL ' + (i2.MODEL || ''), 'SOC ' + (f2.soc || ''), 'VER 254'].join('\n') + '\n';
+          'MODEL ' + (i2.MODEL || ''), 'SOC ' + (f2.soc || ''), 'VER 255'].join('\n') + '\n';
       }
       case 'topo': {
         var s3 = await rustApi('/api/status');
@@ -1042,27 +1047,28 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       case 'oiface': case 'joyoseguard': case 'irqbalance': case 'ksudguard': {
         var name = { oiface: 'oiface', joyoseguard: 'joyose', irqbalance: 'irqbalance', ksudguard: 'ksud' }[cmd];
         if (arg === 'status') {
-          var f6 = await rustApi('/api/features');
-          if (cmd === 'oiface') return 'OIFACE ' + (f6.oiface && f6.oiface.running ? 'RUNNING' : 'STOPPED') + '\n';
+          var f6 = await rustApi('/api/features', null, 35000);
+          var scriptOk = f6.script_ok === false ? '0' : '1';
+          if (cmd === 'oiface') return 'OIFACE ' + (f6.oiface && f6.oiface.running ? 'RUNNING' : 'STOPPED') + '\nOIFACE_SET ' + (f6.oiface && f6.oiface.set === true ? 'ON' : f6.oiface && f6.oiface.set === false ? 'OFF' : 'DEFAULT') + '\nSCRIPT_OK ' + scriptOk + '\n';
           if (cmd === 'joyoseguard') return 'JOYOSE_GUARD ' + (f6.joyose && f6.joyose.on ? 'ON' : 'OFF') +
-            '\nJOYOSE_DEVICE ' + (f6.brand || 'other') + '\nJOYOSE_COMP ' + ((f6.joyose && f6.joyose.comp_state) || 'absent') + '\n';
+            '\nJOYOSE_DEVICE ' + (f6.brand || 'other') + '\nJOYOSE_COMP ' + ((f6.joyose && f6.joyose.comp_state) || 'absent') + '\nSCRIPT_OK ' + scriptOk + '\n';
           if (cmd === 'irqbalance') return 'IRQ_GUARD ' + (f6.irqbalance && f6.irqbalance.on ? 'ON' : 'OFF') +
             '\nIRQ_SOC ' + (f6.soc || 'other') + '\nIRQ_SVC ' + ((f6.irqbalance && f6.irqbalance.svc) || 'msm_irqbalance') +
-            '\nIRQ_STATE ' + ((f6.irqbalance && f6.irqbalance.state) || 'absent') + '\n';
+            '\nIRQ_STATE ' + ((f6.irqbalance && f6.irqbalance.state) || 'absent') + '\nSCRIPT_OK ' + scriptOk + '\n';
           return 'KSUD_GUARD ' + (f6.ksud && f6.ksud.on ? 'ON' : 'OFF') +
             '\nKSUD_DEVICE ' + (f6.brand || 'other') + '\nKSUD_MOD_NEW ' + ((f6.ksud && f6.ksud.mod_new) || 'absent') +
-            '\nKSUD_MOD_COMMON ' + ((f6.ksud && f6.ksud.mod_common) || 'absent') + '\n';
+            '\nKSUD_MOD_COMMON ' + ((f6.ksud && f6.ksud.mod_common) || 'absent') + '\nSCRIPT_OK ' + scriptOk + '\n';
         }
-        await rustApi('/api/feature', { name: name, on: arg === 'on' }, 90000);
-        var fv = await rustApi('/api/features');
-        var actual = name === 'oiface' ? !!(fv.oiface && fv.oiface.running)
+        var fres = await rustApi('/api/feature', { name: name, on: arg === 'on' }, 100000);
+        var fv = (fres && fres.features) || await rustApi('/api/features');
+        var actual = name === 'oiface' ? (fv.oiface && fv.oiface.set !== null && fv.oiface.set !== undefined ? !!fv.oiface.set : !!(fv.oiface && fv.oiface.running))
           : name === 'joyose' ? !!(fv.joyose && fv.joyose.on)
           : name === 'irqbalance' ? !!(fv.irqbalance && fv.irqbalance.on)
           : !!(fv.ksud && fv.ksud.on);
         if (actual !== (arg === 'on')) throw new Error(name + ' 开关回读不一致（实际' + (actual ? '开' : '关') + '）');
         return { oiface: arg === 'on' ? 'OIFACE_ON\n' : 'OIFACE_OFF\n',
           joyoseguard: arg === 'on' ? 'JOYOSE_GUARD_ON\n' : 'JOYOSE_GUARD_OFF\n',
-          irqbalance: arg === 'on' ? 'IRQ_GUARD_ON\n' : 'IRQ_GUARD_OFF\n',
+          irqbalance: arg === 'on' ? 'IRQ_GUARD_ON ' + ((fres && fres.detail) || '') + '\n' : 'IRQ_GUARD_OFF\n',
           ksudguard: arg === 'on' ? 'KSUD_GUARD_ON\n' : 'KSUD_GUARD_OFF\n' }[cmd];
       }
       case 'apply':
@@ -1177,7 +1183,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
         }).slice(-20);
         L.push('===== AppOpt 诊断报告 =====');
         L.push('生成时间: ' + diagTime(now));
-        L.push('模块版本: v254' + (ds && ds.version ? '（守护 ' + ds.version + '）' : ''));
+        L.push('模块版本: v255' + (ds && ds.version ? '（守护 ' + ds.version + '）' : ''));
         L.push('模块目录: ' + MODPATH);
         L.push('');
         L.push('[设备]');
@@ -1274,7 +1280,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
           seen[lhs] = 1;
         });
         var head = '规则体检: 共 ' + total + ' 条规则 · 错误 ' + errs.length + ' · 警告 ' + warns.length + '\n';
-        if (!errs.length && !warns.length) return head + '✓ 全部通过, 没有发现问题\n';
+        if (!errs.length && !warns.length) return head + '✓ 格式初检通过, 没有发现问题\n';
         return head + errs.concat(warns).slice(0, 50).join('\n') + '\n';
       }
       default:
@@ -2551,6 +2557,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
     if (!force && ksudGuardAt && Date.now() - ksudGuardAt < 60000) return; // 252: TTL 30s->60s
     try {
       var ks = force ? await ctlNoDedup('ksudguard', 'status') : await ctl('ksudguard', 'status');
+      if (/SCRIPT_OK 0/.test(ks)) throw new Error('状态探测失败');
       var dev = (ks.match(/KSUD_DEVICE (\S+)/) || [])[1] || '';
       if (dev) noteBrandGroup(dev);
       var show = dev ? dev === 'oppo' : isOplus(brand || brandCache);
@@ -2618,9 +2625,10 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
   // 显示与否以脚本层品牌判定(JOYOSE_DEVICE)为准, 与脚本拦截保持一致
   var joyoseApplicable = null, irqApplicable = null;
   async function refreshJoyoseGuard(brand, force) {
-    if (joyoseApplicable === false) return; // 已判定非小米: 进程页轮询不再发 exec
+    if (!force && joyoseApplicable === false) return; // 已判定非小米: 轮询不再发 exec, force 可复核
     try {
       var js = force ? await ctlNoDedup('joyoseguard', 'status') : await ctl('joyoseguard', 'status');
+      if (/SCRIPT_OK 0/.test(js)) throw new Error('状态探测失败');
       var dev = (js.match(/JOYOSE_DEVICE (\S+)/) || [])[1] || '';
       if (dev) noteBrandGroup(dev);
       var show = dev ? dev === 'xiaomi' : isXiaomi(brand || brandCache);
@@ -2633,7 +2641,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       var on = guardM[1] === 'ON';
       $('tgJoyoseGuard').checked = on;
       // 口径与 ksud/irq 一致: 卡片头按实际生效(组件真禁用才算已开启)
-      $('joyoseGuardState').textContent = !on ? '已关闭'
+      $('joyoseGuardState').textContent = !on ? (compM[1] === 'disabled' ? '已关闭 · 组件仍禁用' : '已关闭')
         : compM[1] === 'disabled' ? '已开启'
         : compM[1] === 'absent' ? '已开启 · 未找到组件' : '已开启 · 未生效';
       $('joyoseGuardState').style.color = !on ? 'var(--text3)' : (compM[1] === 'disabled' ? 'var(--green)' : 'var(--red)');
@@ -2649,9 +2657,10 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
 
   // 高通中断均衡(进程页): 仅高通骁龙显示(SoC 识别, 天玑不显示), 状态随进程页刷新
   async function refreshIrqGuard(force) {
-    if (irqApplicable === false) return; // 已判定非高通: 同上
+    if (!force && irqApplicable === false) return; // 已判定非高通: 同上, force 可复核
     try {
       var iq = force ? await ctlNoDedup('irqbalance', 'status') : await ctl('irqbalance', 'status');
+      if (/SCRIPT_OK 0/.test(iq)) throw new Error('状态探测失败');
       var socM = /IRQ_SOC (\S+)/.exec(iq);
       if (socM) socCache = socM[1];
       var show = socM ? socM[1] === 'qualcomm' : socCache === 'qualcomm';
@@ -2665,7 +2674,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       $('tgIrqGuard').checked = on;
       var irqRun = stateM[1] === 'running';
       var irqStop = stateM[1] === 'stopped';
-      setText($('irqGuardState'), !on ? '已关闭' : (irqStop ? '已开启' : (irqRun ? '已开启 · 未生效' : '已开启 · 未探测到服务')));
+      setText($('irqGuardState'), !on ? (irqStop ? '已关闭 · 服务仍停止' : '已关闭') : (irqStop ? '已开启' : (irqRun ? '已开启 · 未生效' : '已开启 · 未探测到服务')));
       $('irqGuardState').style.color = !on ? 'var(--text3)' : (irqStop ? 'var(--green)' : 'var(--red)');
       setText($('irqGuardSvc'), irqRun ? '运行中' : irqStop ? '已停止' : '未探测到');
     } catch (e) {
@@ -2678,10 +2687,12 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
   async function refreshOifaceGuard(force) {
     try {
       var os = force ? await ctlNoDedup('oiface', 'status') : await ctl('oiface', 'status');
+      if (/SCRIPT_OK 0/.test(os)) throw new Error('状态探测失败');
       var m = /OIFACE (RUNNING|STOPPED)/.exec(os);
       if (!m) throw new Error('oiface 状态缺失');
       var runO = m[1] === 'RUNNING';
-      setText($('oifaceState'), runO ? '已开启' : '未启用');
+      var setM = /OIFACE_SET (ON|OFF|DEFAULT)/.exec(os);
+      setText($('oifaceState'), runO ? '已开启 · 运行中' : (setM && setM[1] === 'ON' ? '已设置开启 · 未运行' : '未启用'));
       $('oifaceState').style.color = runO ? 'var(--green)' : 'var(--text3)';
       $('tgOiface').checked = runO;
     } catch (e) {
@@ -2731,8 +2742,8 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
   // 帧率跑不满/波动大时清理系统云控缓存: 默认只清 6 个智慧服务
   // 独立项: 默认不参与一键清理, 由各自开关控制, 也可单独清理
   var CLOUD_CLEAN_OPTIONAL = [
-    { pkg: 'com.oplus.cosa', name: '应用增强服务', toggleId: 'cloudIncludeCosa', btnId: 'btnCleanCosa', storeKey: 'appopt-cloud-include-cosa', uninstallUpdates: false },
-    { pkg: 'com.oplus.games', name: '游戏助手', toggleId: 'cloudIncludeGames', btnId: 'btnCleanGames', storeKey: 'appopt-cloud-include-games', uninstallUpdates: true }
+    { key: 'cosa', pkg: 'com.oplus.cosa', name: '应用增强服务', toggleId: 'cloudIncludeCosa', btnId: 'btnCleanCosa', storeKey: 'appopt-cloud-include-cosa', uninstallUpdates: false },
+    { key: 'games', pkg: 'com.oplus.games', name: '游戏助手', toggleId: 'cloudIncludeGames', btnId: 'btnCleanGames', storeKey: 'appopt-cloud-include-games', uninstallUpdates: true }
   ];
 
   // 设备适配(245): 清理云控仅 OPPO/一加/真我 显示整卡;
@@ -2777,7 +2788,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
     return queueCtlWrite(function () { return cleanCloudViaApiInner(body); });
   }
   async function cleanCloudViaApiInner(body) {
-    var r = await rustApi('/api/cloud/clean', body, 120000);
+    var r = await rustApi('/api/cloud/clean', body, 190000);
     return (r && r.results) || [];
   }
 
@@ -2821,7 +2832,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
     var st = $('cloudCleanState');
     if (st) st.textContent = '正在清理' + item.name + '…';
     var r;
-    try { r = (await cleanCloudViaApi({ only: item.pkg }))[0] || { name: item.name, ok: false, msg: '无结果' }; }
+    try { r = (await cleanCloudViaApi({ only: item.key }))[0] || { name: item.name, ok: false, msg: '无结果' }; }
     catch (e) { r = { name: item.name, ok: false, msg: e.message || '清理失败' }; }
     finally { cloudCleanBusy = false; updateCloudCleanGate(brandCache); }
     renderCloudCleanList([r]);
@@ -3134,8 +3145,8 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       try {
         var out = await ctl('oiface', want ? 'on' : 'off');
         if (String(out).indexOf(want ? 'OIFACE_ON' : 'OIFACE_OFF') === -1) throw new Error(String(out).trim() || 'oiface 操作无回执');
-        await refreshOifaceGuard(true); // 只复核 oiface(原连带 joyose+irq 共 3 次 exec)
         showToast('oiface ' + (want ? '已开启' : '未启用'));
+        refreshOifaceGuard(true); // 复核不阻塞提示
       } catch (e) {
         showToast(isUnsupported(e) ? '当前设备不支持 oiface（仅 OPPO/一加/真我）' : '操作失败: ' + e.message, 'error');
         refreshOifaceGuard();
@@ -3158,8 +3169,8 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
         try {
           var out = await ctl('ksudguard', 'on');
           if (String(out).indexOf('KSUD_GUARD_ON') === -1) throw new Error(String(out).trim() || '开启无回执');
-          await refreshKsudGuard(null, true);
           showToast('已开启防杀 ksud，安全守护模块已尝试卸载');
+          refreshKsudGuard(null, true);
         } catch (e) {
           showToast(isUnsupported(e) ? '当前设备不支持（仅 OPPO/真我/一加）' : '操作失败: ' + e.message, 'error');
           refreshKsudGuard(null, true);
@@ -3172,8 +3183,8 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       try {
         var out = await ctl('joyoseguard', want ? 'on' : 'off');
         if (String(out).indexOf(want ? 'JOYOSE_GUARD_ON' : 'JOYOSE_GUARD_OFF') === -1) throw new Error(String(out).trim() || 'Joyose 操作无回执');
-        await refreshJoyoseGuard(null, true);
         showToast(want ? '已开启 Joyose，调度组件已禁用' : '已关闭，Joyose 组件已恢复启用');
+        refreshJoyoseGuard(null, true);
       } catch (e) {
         showToast(isUnsupported(e) ? '当前设备不支持（仅小米/红米/POCO）' : '操作失败: ' + e.message, 'error');
         refreshJoyoseGuard();
@@ -3185,8 +3196,9 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
       try {
         var out = await ctl('irqbalance', want ? 'on' : 'off');
         if (String(out).indexOf(want ? 'IRQ_GUARD_ON' : 'IRQ_GUARD_OFF') === -1) throw new Error(String(out).trim() || '中断均衡操作无回执');
-        await refreshIrqGuard(true);
-        showToast(want ? '已停掉 msm_irqbalance，中断已固定小核' : '已恢复 irqbalance 服务');
+        var pm = /pinned=(\d+)\s+skipped=(\d+)/.exec(String(out));
+        showToast(want ? ('已停掉 msm_irqbalance，中断已固定小核' + (pm ? '（固定 ' + pm[1] + ' 个，跳过不可写 ' + pm[2] + ' 个）' : '')) : '已恢复 irqbalance 服务');
+        refreshIrqGuard(true);
       } catch (e) {
         showToast(isUnsupported(e) ? '当前设备不支持（仅高通骁龙，天玑不支持）' : '操作失败: ' + e.message, 'error');
         refreshIrqGuard();
