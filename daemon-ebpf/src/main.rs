@@ -128,8 +128,10 @@ fn exec_parse() -> EventMeta {
     }
 }
 
-/// FORK 检查已管理线程的父线程，EXEC 检查自身，均以白名单兜底
-/// FORK 通过时立即占位 APPLIED_MAP[child_tid]=0，防 RENAME 竞态过滤
+/// FORK 检查已管理线程的父线程，EXEC 检查自身，均以白名单兜底。
+/// 通过门控即占位 APPLIED_MAP[tid]=0，防用户态派发前 RENAME 被过滤：
+/// FORK 子线程（父已跟踪或 child_comm 白名单命中）一律占位；
+/// EXEC 自身未跟踪而通过必为白名单命中，占位；EXEC 已跟踪不覆盖已有 mask
 #[inline(always)]
 fn report_named_event(ctx: &TracePointContext, event_type: u32) -> u32 {
     let meta = if event_type == EVENT_FORK {
@@ -151,7 +153,7 @@ fn report_named_event(ctx: &TracePointContext, event_type: u32) -> u32 {
         return 0;
     }
 
-    if event_type == EVENT_FORK && is_tracked {
+    if meta.tid > 0 && (event_type == EVENT_FORK || !is_tracked) {
         let _ = APPLIED_MAP.insert(meta.tid as u32, 0, 0);
     }
 
