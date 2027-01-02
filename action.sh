@@ -139,7 +139,7 @@ find_daemon_pid() {
 		[ -d "$_d" ] || continue
 		[ "$(cat "${_d}/comm" 2>/dev/null)" = "AppOpt" ] && _scan="${_scan} ${_d#/proc/}"
 	done
-	for _cand in $_pf $(pidof AppOpt 2>/dev/null) $_scan; do
+	for _cand in $_pf $(command -v timeout >/dev/null 2>&1 && timeout -k 1 2 pidof AppOpt 2>/dev/null || pidof AppOpt 2>/dev/null) $_scan; do
 		if is_our_daemon_pid "$_cand"; then echo "$_cand"; return 0; fi
 	done
 	echo ""
@@ -281,9 +281,24 @@ restart_daemon() {
 		sleep 1; _i=$((_i+1))
 	done
 	[ -z "$_still" ] || return 1
-	# 停干净确认：不应再有自家守护残留
-	[ -z "$(find_all_daemon_pids)" ] || return 1
-	sh "${MODDIR}/service.sh" >/dev/null 2>&1
+	# 看护可能已抢先把守护拉回来（新进程读的是新 AppOpt.json，
+	# 即新模式）：pid 不在旧目标集里即已生效，不能误报失败。
+	# 残留的若是旧目标 pid 才算没停干净。
+	_now="$(find_daemon_pid)"
+	if [ -n "$_now" ]; then
+		case " $_targets " in
+			*" ${_now}:"*) return 1 ;;
+			*) return 0 ;;
+		esac
+	fi
+	# APPOPT_RELAUNCH=1：系统运行中重启不等 boot_completed
+	# （旧版 prop 异常时 service 会等满 120 秒，action 陪卡），
+	# 也不清日志。service 限时 25 秒，超时杀 shell 不杀已拉起守护。
+	if command -v timeout >/dev/null 2>&1; then
+		APPOPT_RELAUNCH=1 timeout -k 2 25 sh "${MODDIR}/service.sh" >/dev/null 2>&1
+	else
+		APPOPT_RELAUNCH=1 sh "${MODDIR}/service.sh" >/dev/null 2>&1
+	fi
 	[ -n "$(find_daemon_pid)" ]
 }
 
@@ -333,11 +348,24 @@ mode_choose_volkey() {
 		getevent -c 1 > "$_evf" 2>/dev/null &
 		_gpid=$!
 		proc_starttime "$_gpid"; _gstart="$PROC_START"
-		sleep "$_wait"
-		if pid_alive "$_gpid" && { [ -z "$_gstart" ] || { proc_starttime "$_gpid" && [ "$PROC_START" = "$_gstart" ]; }; }; then
+		# 细粒度等待：按键一到 getevent 即退出，不睡满整轮才判定
+		_slices=$((_wait * 5)); _si=0
+		while [ "$_si" -lt "$_slices" ]; do
+			pid_gone "$_gpid" && break
+			sleep 0.2; _si=$((_si + 1))
+		done
+		if ! pid_gone "$_gpid" && { [ -z "$_gstart" ] || { proc_starttime "$_gpid" && [ "$PROC_START" = "$_gstart" ]; }; }; then
 			cmdline_of "/proc/$_gpid/cmdline"; case "$CMD_LINE" in *getevent*) kill "$_gpid" 2>/dev/null ;; esac
 		fi
-		wait "$_gpid" 2>/dev/null
+		# 有界等待：getevent 不响应 TERM 时旧版 wait 无限卡 action
+		_wi=0
+		while [ "$_wi" -lt 10 ] && ! pid_gone "$_gpid"; do sleep 0.1; _wi=$((_wi + 1)); done
+		if ! pid_gone "$_gpid" && { [ -z "$_gstart" ] || { proc_starttime "$_gpid" && [ "$PROC_START" = "$_gstart" ]; }; }; then
+			cmdline_of "/proc/$_gpid/cmdline"; case "$CMD_LINE" in *getevent*) kill -9 "$_gpid" 2>/dev/null ;; esac
+			_wi=0
+			while [ "$_wi" -lt 10 ] && ! pid_gone "$_gpid"; do sleep 0.1; _wi=$((_wi + 1)); done
+		fi
+		pid_gone "$_gpid" && wait "$_gpid" 2>/dev/null
 		_ev=""
 		if [ -f "$_evf" ]; then
 			while IFS= read -r _el || [ -n "$_el" ]; do
