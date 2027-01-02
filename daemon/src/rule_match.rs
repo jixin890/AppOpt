@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::MAX_THREAD_LEN;
-use crate::apply_affinity::read_cmdline;
+use crate::apply_affinity::{read_cmdline, stat_fields};
 use crate::config::{AppConfig, RuleMods};
 use crate::cpuset::{ensure_cpuset_dir, CpuSet};
 use crate::lock_ignore_poison;
@@ -33,14 +32,9 @@ static ELECT: std::sync::LazyLock<Mutex<HashMap<String, ElectState>>> =
 const ELECT_DWELL: Duration = Duration::from_secs(5);
 
 fn thread_jiffies(tid: i32) -> Option<u64> {
-    let stat = fs::read_to_string(format!("/proc/{}/stat", tid)).ok()?;
-    // comm 可能含空格/括号，从最后一个 ')' 后切分：其后字段从 state(3) 起
-    let rest = stat.rsplit_once(')')?.1;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // fields[0]=state(3)，utime=14 -> fields[11]，stime=15 -> fields[12]
-    let utime: u64 = fields.get(11)?.parse().ok()?;
-    let stime: u64 = fields.get(12)?.parse().ok()?;
-    Some(utime + stime)
+    // rest[0]=state(3)，utime=14 -> 下标 11，stime=15 -> 下标 12
+    let mut out = [0u64; 2];
+    stat_fields(tid, &[11, 12], &mut out).then_some(out[0] + out[1])
 }
 
 /// 注册选举候选并返回当前赢家 tid。迟滞：挑战者速率须 > 赢家 1.5 倍 + 0.05，
