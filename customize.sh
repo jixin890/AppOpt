@@ -19,6 +19,11 @@ command -v set_perm >/dev/null 2>&1 || set_perm() {
 	# set_perm <文件> <uid> <gid> <权限> [SELinux上下文]
 	chmod "$4" "$1" 2>/dev/null
 }
+# 外部命令限时：守护 -v/getprop/pgrep 卡住不能让安装无限等
+run_bounded() {
+	_secs="$1"; shift
+	if command -v timeout >/dev/null 2>&1; then timeout -k 2 "$_secs" "$@"; else "$@"; fi
+}
 command -v set_perm_recursive >/dev/null 2>&1 || set_perm_recursive() {
 	# set_perm_recursive <目录> <uid> <gid> <目录权限> <文件权限>
 	[ -d "$1" ] || return 0
@@ -112,12 +117,12 @@ extract_bin() {
 	# 二进制可能暂时跑不起来，不自检不误中止。失败先修正
 	# SELinux 上下文重试一次，仍失败中止请截图反馈。
 	if [ "$(getprop_safe sys.boot_completed)" = "1" ]; then
-		_ver="$("$MODPATH/AppOpt" -v 2>/dev/null)"; _vrc=$?
+		_ver="$(run_bounded 5 "$MODPATH/AppOpt" -v 2>/dev/null)"; _vrc=$?
 		if [ "$_vrc" = "0" ] && [ -n "$_ver" ]; then
 			ui_print "- 守护进程自检: 可执行 ✓ ($_ver)"
 		else
 			chcon u:object_r:system_file:s0 "$MODPATH/AppOpt" 2>/dev/null
-			_ver="$("$MODPATH/AppOpt" -v 2>/dev/null)"; _vrc=$?
+			_ver="$(run_bounded 5 "$MODPATH/AppOpt" -v 2>/dev/null)"; _vrc=$?
 			if [ "$_vrc" = "0" ] && [ -n "$_ver" ]; then
 				ui_print "- 守护进程自检: 修正 SELinux 上下文后可执行 ✓ ($_ver)"
 			else
@@ -224,7 +229,7 @@ module_instructions() {
 	cores=$(for cpus in /sys/devices/system/cpu/cpufreq/*/related_cpus; do 
 		[ -f "$cpus" ] && cat "$cpus" | wc -w
 	done | paste -sd+)
-	ui_print "当前$(getprop ro.soc.model)设备为$(nproc)核CPU，规格是：$cores"
+	ui_print "当前$(getprop_safe ro.soc.model)设备为$(nproc)核CPU，规格是：$cores"
 	ui_print "可用CPU范围：$all_core"
 	ui_print "------------------------------------------"
 	[ -n "$e_core" ] && echo "$(format_cpu_ranges "$e_core") 为能效小核，频率最高$((e_core_freq/1000)) MHz"
@@ -357,6 +362,12 @@ proc_starttime() {
 	case "$PROC_START" in ''|*[!0-9]*) PROC_START=""; return 1 ;; esac
 }
 pid_alive() { [ -n "$1" ] && [ -d "/proc/$1" ]; }
+proc_is_zombie() {
+	_st=""; IFS= read -r _st < "/proc/$1/stat" 2>/dev/null || return 1
+	_rest="${_st##*) }"
+	[ "${_rest%% *}" = "Z" ]
+}
+pid_gone() { ! pid_alive "$1" || proc_is_zombie "$1"; }
 
 # 读 json 的 mode 字符串：输出 default|asoul，无/非法输出空
 read_run_mode_json() {
@@ -421,10 +432,19 @@ mode_choose_volkey() {
 			pid_alive "$_gpid" || break
 			sleep 0.2; _si=$((_si+1))
 		done
-		if pid_alive "$_gpid" && { [ -z "$_gstart" ] || { proc_starttime "$_gpid" && [ "$PROC_START" = "$_gstart" ]; }; }; then
+		if ! pid_gone "$_gpid" && { [ -z "$_gstart" ] || { proc_starttime "$_gpid" && [ "$PROC_START" = "$_gstart" ]; }; }; then
 			cmdline_of "/proc/$_gpid/cmdline"; case "$CMD_LINE" in *getevent*) kill "$_gpid" 2>/dev/null ;; esac
 		fi
-		wait "$_gpid" 2>/dev/null
+		# 有界等待：getevent 不响应 TERM 时旧版 wait 无限卡安装；
+		# 超时 KILL 复验身份，仍不退也不陪卡（孤儿至多吃一个按键事件）
+		_wi=0
+		while [ "$_wi" -lt 10 ] && ! pid_gone "$_gpid"; do sleep 0.1; _wi=$((_wi + 1)); done
+		if ! pid_gone "$_gpid" && { [ -z "$_gstart" ] || { proc_starttime "$_gpid" && [ "$PROC_START" = "$_gstart" ]; }; }; then
+			cmdline_of "/proc/$_gpid/cmdline"; case "$CMD_LINE" in *getevent*) kill -9 "$_gpid" 2>/dev/null ;; esac
+			_wi=0
+			while [ "$_wi" -lt 10 ] && ! pid_gone "$_gpid"; do sleep 0.1; _wi=$((_wi + 1)); done
+		fi
+		pid_gone "$_gpid" && wait "$_gpid" 2>/dev/null
 		_ev=""
 		if [ -f "$_evf" ]; then
 			while IFS= read -r _el || [ -n "$_el" ]; do
@@ -499,7 +519,7 @@ choose_run_mode_install() {
 # e_core/p_core/hp_core 与 format_cpu_ranges，不重复探测。
 # 与旧 C 守护绑定的已删功能检查不搬。
 getprop_safe() {
-	command -v getprop >/dev/null 2>&1 && getprop "$1" 2>/dev/null
+	command -v getprop >/dev/null 2>&1 && run_bounded 2 getprop "$1" 2>/dev/null
 }
 device_name_get() {
 	# v252 机型识别：各品牌营销名优先，最后回退 model
@@ -513,7 +533,7 @@ device_name_get() {
 	done
 	# 全量属性里找 *.market.name / *.market_name（v252 口径）
 	if command -v getprop >/dev/null 2>&1; then
-		_v="$(getprop 2>/dev/null | sed -n '/\.market[._]\{0,1\}name\]/{s/.*: \[\(.*\)\]/\1/;/./{p;q}}')"
+		_v="$(run_bounded 3 getprop 2>/dev/null | sed -n '/\.market[._]\{0,1\}name\]/{s/.*: \[\(.*\)\]/\1/;/./{p;q}}')"
 		[ -n "$_v" ] && { echo "$_v"; return; }
 	fi
 	echo "未知机型"
@@ -526,7 +546,7 @@ soc_name_get() {
 		[ -n "$_v" ] && { echo "$_v"; return; }
 	done
 	if command -v getprop >/dev/null 2>&1; then
-		_v="$(getprop 2>/dev/null | sed -n -E '/ro\.(system|vendor|product|odm|system_ext).*\.soc_model\]/{s/.*: \[(.*)\]/\1/;/./{p;q}}')"
+		_v="$(run_bounded 3 getprop 2>/dev/null | sed -n -E '/ro\.(system|vendor|product|odm|system_ext).*\.soc_model\]/{s/.*: \[(.*)\]/\1/;/./{p;q}}')"
 		[ -n "$_v" ] && { echo "$_v"; return; }
 	fi
 	for _p in ro.board.platform; do
@@ -534,7 +554,7 @@ soc_name_get() {
 		[ -n "$_v" ] && { echo "$_v"; return; }
 	done
 	if command -v getprop >/dev/null 2>&1; then
-		_v="$(getprop 2>/dev/null | sed -n -E '/ro\.(system|vendor|product|odm|system_ext).*\.platform\]/{s/.*: \[(.*)\]/\1/;/./{p;q}}')"
+		_v="$(run_bounded 3 getprop 2>/dev/null | sed -n -E '/ro\.(system|vendor|product|odm|system_ext).*\.platform\]/{s/.*: \[(.*)\]/\1/;/./{p;q}}')"
 		[ -n "$_v" ] && { echo "$_v"; return; }
 	fi
 	_v="$(getprop_safe ro.hardware)"
@@ -623,7 +643,7 @@ show_device_info() {
 # 路径与 AppOpt-ebpf）不算冲突，避免覆盖安装误报。
 check_program_running() {
 	command -v pgrep >/dev/null 2>&1 || return 0
-	_progs="$(pgrep -lf "AppOpt|CuDaemon|uperf" 2>/dev/null)"
+	_progs="$(run_bounded 5 pgrep -lf "AppOpt|CuDaemon|uperf" 2>/dev/null)"
 	[ -n "$_progs" ] || return 0
 	_others=""
 	_old_ifs="$IFS"; IFS='
@@ -727,7 +747,10 @@ optimize_rules_config() {
 		  semi = index(val, ";"); mods = ""
 		  if (semi > 0) { mods = substr(val, semi); core = substr(val, 1, semi - 1) } else core = val
 		  new = core
-		  if (mods == "" && lhs ~ /\{(RenderThread|hwuiTask\*|mali-\*|\*Anim\*|DefaultDispatch|main|launcher-loader)\}/) new = "p-core,hp-core"
+		  if (lhs ~ /^(com\.miui\.home|com\.android\.systemui)/ && core == "p-core") new = "p-core,hp-core"
+		  else if (lhs ~ /^(com\.miui\.home|com\.android\.systemui)\{Binder:/) new = "p-core,hp-core"
+		  else if (lhs ~ /^(com\.miui\.home|com\.android\.systemui)$/ && (core == "0-6" || core == "0-5")) new = "all-core"
+		  else if (mods == "" && lhs ~ /\{(RenderThread|hwuiTask\*|mali-\*|\*Anim\*|DefaultDispatch|main|launcher-loader)\}/) new = "p-core,hp-core"
 		  else if (core == "e-core" && lhs ~ /\{(\*Decode\*|decode|glide-\*|\*decode\*)\}/) new = "p-core"
 		  else if (core == "e-core" && lhs ~ /inder/) new = "e-core,p-core"
 		  else if (lhs !~ /\{/ && (core == "0-5" || core == "0-2,3-5")) new = "0-6"
@@ -742,6 +765,36 @@ optimize_rules_config() {
 		rm -f "$_tmp" 2>/dev/null
 	fi
 }
+
+# 升级合并新规则：旧 conf 整份保留时，把包内新规则中缺失的
+# LHS 追加进去（旧值优先不覆盖），新游戏规则不再只躺在
+# applist.conf.new 里不生效；gamelist 同理补缺失条目。幂等。
+merge_missing_rules() {
+	_f="$MODPATH/applist.conf"; _new="$MODPATH/applist.conf.new"
+	if [ -s "$_f" ] && [ -s "$_new" ]; then
+		_tmp="$_f.merge.tmp"
+		if awk '
+			FNR==NR { if ($0 ~ /=/) { split($0,a,"="); have[a[1]]=1 } next }
+			/^#/ || /^$/ { buf = buf $0 "\n"; next }
+			/=/{ split($0,a,"="); if (!(a[1] in have)) { printf "%s", buf; print; n++ } buf=""; next }
+			{ buf="" }
+			END { }
+		' "$_f" "$_new" > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
+			printf '\n# 升级合并的新规则\n' >> "$_f"
+			cat "$_tmp" >> "$_f" && chmod 600 "$_f" 2>/dev/null
+			ui_print "- 已合并包内新增规则到旧配置（旧值优先）"
+		fi
+		rm -f "$_tmp" 2>/dev/null
+	fi
+	_g="$MODPATH/gamelist.prop"; _gnew="$MODPATH/gamelist.prop.new"
+	if [ -s "$_g" ] && [ -s "$_gnew" ]; then
+		while IFS= read -r _line; do
+			case "$_line" in ''|'#'*) continue;; esac
+			grep -qxF "$_line" "$_g" 2>/dev/null || printf '%s\n' "$_line" >> "$_g"
+		done < "$_gnew"
+	fi
+}
+
 preserve_extra_settings() {
 	strip_removed_rules
 	optimize_rules_config
@@ -768,6 +821,7 @@ preserve_extra_settings() {
 	fi
 	strip_removed_rules
 	optimize_rules_config
+	merge_missing_rules
 	if [ -s "$OLD_DIR/gamelist.prop" ]; then
 		if cmp -s "$OLD_DIR/gamelist.prop" "$MODPATH/gamelist.prop" 2>/dev/null; then
 			:
@@ -784,6 +838,7 @@ preserve_extra_settings() {
 	elif [ -e "$OLD_DIR/gamelist.prop" ]; then
 		ui_print "! 旧 gamelist.prop 为空，已改用包内新名单"
 	fi
+	merge_missing_rules
 }
 # description 改写：设备/处理器/拓扑打头，原描述保留在后
 rewrite_description() {
@@ -902,7 +957,7 @@ stop_old_procguard() {
 	_marks=""
 	# pgrep 快路径：一次匹配，避免逐个 sh 进程读 cmdline 拖慢安装
 	if command -v pgrep >/dev/null 2>&1; then
-		for _pid in $(pgrep -f 'AppOpt_Jixin/service\.sh.*--(procguard|guard|watchdog)' 2>/dev/null); do
+		for _pid in $(run_bounded 5 pgrep -f 'AppOpt_Jixin/service\.sh.*--(procguard|guard|watchdog)' 2>/dev/null); do
 			[ "$_pid" = "$$" ] && continue
 			proc_starttime "$_pid"
 			_marks="${_marks} ${_pid}:${PROC_START}"
@@ -1080,6 +1135,67 @@ stop_old_keeper() {
 	done
 	return 1
 }
+# 停旧 service.sh 运行者（看护本体 cmdline 也是 service.sh、看护
+# 拉起中的 service 子进程、并发手动启动）：只停看护 pid 文件时，
+# pid 文件丢失的看护或其已拉起的 service 孤儿会在停完旧守护后
+# 把旧守护拉回来与新守护双跑。身份认参数精确等于自家 service.sh
+# 路径（sh/timeout 形态），逐个记 starttime，KILL 前复验。
+service_runner_marks() {
+	for _d in /proc/[0-9]*; do
+		[ -d "$_d" ] || continue
+		_pid="${_d#/proc/}"
+		[ "$_pid" = "$$" ] && continue
+		_comm="$(cat "${_d}/comm" 2>/dev/null)"
+		case "$_comm" in sh|bash|mksh|ash|timeout) ;; *) continue ;; esac
+		cmdline_of "${_d}/cmdline" || continue
+		_hit=0
+		for _arg in $CMD_LINE; do
+			case "$_arg" in
+				"$MODPATH/service.sh"|*/AppOpt_Jixin/service.sh) _hit=1 ;;
+			esac
+			[ -n "$OLD_DIR" ] && [ "$_arg" = "$OLD_DIR/service.sh" ] && _hit=1
+		done
+		[ "$_hit" = "1" ] || continue
+		proc_starttime "$_pid"
+		echo "${_pid}:${PROC_START}"
+	done
+}
+stop_old_service_runners() {
+	_marks="$(service_runner_marks)"
+	[ -n "$_marks" ] || return 0
+	for _m in $_marks; do kill "${_m%%:*}" 2>/dev/null; done
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_alive=""
+		for _m in $_marks; do
+			_pid="${_m%%:*}"; _start="${_m#*:}"
+			if ! pid_gone "$_pid" && { [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; }; then
+				_alive="${_alive} ${_m}"
+			fi
+		done
+		[ -z "$_alive" ] && return 0
+		sleep 0.2; _i=$((_i + 1))
+	done
+	for _m in $_alive; do
+		_pid="${_m%%:*}"; _start="${_m#*:}"
+		if { [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; }; then
+			kill -9 "$_pid" 2>/dev/null
+		fi
+	done
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_still=""
+		for _m in $_alive; do
+			_pid="${_m%%:*}"; _start="${_m#*:}"
+			if ! pid_gone "$_pid" && { [ -z "$_start" ] || { proc_starttime "$_pid" && [ "$PROC_START" = "$_start" ]; }; }; then
+				_still="${_still} ${_m}"
+			fi
+		done
+		[ -z "$_still" ] && return 0
+		sleep 0.2; _i=$((_i + 1))
+	done
+	return 1
+}
 immediate_start() {
 	# 覆盖安装默认启用：安装器会把旧模块的 disable/remove 标记带到
 	# 新包，覆盖刷入即视为重新启用，清掉标记免管理器提示未启用；
@@ -1115,6 +1231,10 @@ immediate_start() {
 		ui_print "- ⚠ 旧进程守护未能退出, 未立即启动新进程, 重启后生效"
 		return 0
 	fi
+	if ! stop_old_service_runners; then
+		ui_print "- ⚠ 旧 service/看护子进程未能退出, 未立即启动新进程, 重启后生效"
+		return 0
+	fi
 	if ! stop_own_appopt_all; then
 		ui_print "- ⚠ 旧 AppOpt 守护进程未能退出, 未立即启动新进程, 重启后生效"
 		return 0
@@ -1122,9 +1242,12 @@ immediate_start() {
 	chmod 755 "$MODPATH/AppOpt" "$MODPATH/service.sh" 2>/dev/null
 	# 启动尝试（最多两次）：旧守护刚停时端口/锁/残留 pid 可能让首启
 	# 失败，清理后重试一次；成功判定多路（新旧目录 pid 文件+全表扫描
-	# 自家守护），service 落到旧目录时也不误报未启动。单次轮询约
-	# 6 秒先查后睡，正常启动 1-2 秒即返回，不干等。
-	_ipid=""; _attempt=0
+	# 自家守护），service 落到旧目录时也不误报未启动。
+	# 启动器存活判定必须认僵尸：后台 service 退出后是本 shell 的
+	# 僵尸子进程，/proc 仍在，旧版 pid_alive 恒真、每轮干等满
+	# 轮询；反之启动器还活着（等锁/扫描慢）时绝不能判失败重试，
+	# 否则 stop_own 会杀掉刚拉起的守护、第二轮与第一轮竞态。
+	_ipid=""; _attempt=0; _web_ok=0
 	while [ "$_attempt" -lt 2 ] && [ -z "$_ipid" ]; do
 		_attempt=$((_attempt+1))
 		cleanup_stale_locks
@@ -1138,8 +1261,9 @@ immediate_start() {
 			nohup sh "$MODPATH/service.sh" >> "$MODPATH/AppOpt.log" 2>&1 < /dev/null &
 		fi
 		_launcher=$!
+		proc_starttime "$_launcher"; _launcher_start="$PROC_START"
 		_i=0
-		while [ "$_i" -lt 60 ]; do
+		while [ "$_i" -lt 150 ]; do
 			for _pf in "$MODPATH/runtime/AppOpt.pid" "$OLD_DIR/runtime/AppOpt.pid"; do
 				[ -n "$OLD_DIR" ] || case "$_pf" in "$MODPATH"*) ;; *) continue ;; esac
 				_cand=""
@@ -1157,24 +1281,53 @@ immediate_start() {
 				done
 				[ -n "$_ipid" ] && break
 			fi
-			# service 已退出且约 1 秒仍无守护 pid：首启已失败，
-			# 不再轮询满 6 秒，立刻清残留重试
-			if [ "$_i" -ge 10 ] && ! pid_alive "$_launcher"; then
+			# service 已退出（僵尸也算）且约 0.5 秒仍无守护 pid：
+			# 首启已失败，不再轮询，立刻清残留重试
+			if [ "$_i" -ge 5 ] && pid_gone "$_launcher"; then
 				break
 			fi
 			sleep 0.1; _i=$((_i+1))
 		done
-		# 再确认不是启动即退；退了则清残留重试
 		if [ -n "$_ipid" ]; then
-sleep 0.1
+			# 等 service 走完 Web 监听校验再判成功（至多约 3 秒），
+			# 并确认守护不是启动即退
+			_i=0
+			while [ "$_i" -lt 30 ] && ! pid_gone "$_launcher"; do sleep 0.1; _i=$((_i + 1)); done
 			is_own_appopt_pid "$_ipid" || _ipid=""
 		fi
-		if [ -z "$_ipid" ] && [ "$_attempt" -lt 2 ]; then
-			stop_own_appopt_all >/dev/null 2>&1
+		if [ -z "$_ipid" ]; then
+			# 重试/放弃前启动器必须先退干净：还活着说明它可能正要
+			# 拉起守护，此时 stop_own/清锁/删 pid 文件都会与它竞态。
+			# 等满轮询仍不退则 TERM/KILL 启动器（守护是 nohup 子
+			# 进程，不随 service shell 死；随后 stop_own 一并清）。
+			if ! pid_gone "$_launcher"; then
+				kill "$_launcher" 2>/dev/null
+				_i=0
+				while [ "$_i" -lt 20 ] && ! pid_gone "$_launcher"; do sleep 0.1; _i=$((_i + 1)); done
+				if ! pid_gone "$_launcher" && { [ -z "$_launcher_start" ] || { proc_starttime "$_launcher" && [ "$PROC_START" = "$_launcher_start" ]; }; }; then
+					kill -9 "$_launcher" 2>/dev/null
+				fi
+			fi
+			pid_gone "$_launcher" && wait "$_launcher" 2>/dev/null
+			[ "$_attempt" -lt 2 ] && stop_own_appopt_all >/dev/null 2>&1
+		else
+			pid_gone "$_launcher" && wait "$_launcher" 2>/dev/null
 		fi
 	done
 	if [ -n "$_ipid" ]; then
-		ui_print "- ✅ AppOpt 已启动 [PID: ${_ipid}],无需重启"
+		# Web 真监听才报完全成功：守护活着但 8889 被占/未监听时
+		# WebUI 仍打不开，旧版只看 pid 就报 ✅ 是假成功
+		_inodes="$(awk '$2 ~ /:22B9$/ && $4 == "0A" { print $10 }' /proc/net/tcp /proc/net/tcp6 2>/dev/null)"
+		for _ino in $_inodes; do
+			for _fd in "/proc/${_ipid}/fd/"*; do
+				[ "$(readlink "$_fd" 2>/dev/null)" = "socket:[${_ino}]" ] && _web_ok=1
+			done
+		done
+		if [ "$_web_ok" = "1" ]; then
+			ui_print "- ✅ AppOpt 已启动 [PID: ${_ipid}],无需重启"
+		else
+			ui_print "- ⚠ AppOpt 守护已启动 [PID: ${_ipid}] 但 Web 端口 8889 未监听, 守护将自动重试绑定, 也可查看 AppOpt.log"
+		fi
 	else
 		ui_print "- ⚠ AppOpt 未立即启动, 重启后自动启动生效, 也可查看 AppOpt.log"
 	fi
@@ -1185,6 +1338,11 @@ install_cleanup() {
 	chmod 700 "$MODPATH/runtime" 2>/dev/null
 	# 敏感配置 0600（v252 口径：原全目录 0644 世界可读）
 	for _cf in AppOpt.json applist.conf gamelist.prop; do
+		[ -f "$MODPATH/$_cf" ] && chmod 600 "$MODPATH/$_cf" 2>/dev/null
+	done
+	# set_perm_recursive 全目录 0644 会把日志与 web token 也放宽，
+	# 这里收回（token 靠 runtime 0700 兜底，日志在模块根目录）
+	for _cf in AppOpt.log AppOpt.log.1 runtime/.web_token; do
 		[ -f "$MODPATH/$_cf" ] && chmod 600 "$MODPATH/$_cf" 2>/dev/null
 	done
 	# 历代备份产物与临时残留（只清模块目录，不动用户导出备份）

@@ -43,6 +43,20 @@ log_msg() {
 	echo "[$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)] service: $*" >> "$LOG_FILE" 2>/dev/null
 	chmod 600 "$LOG_FILE" 2>/dev/null
 }
+# getprop 卡住（属性服务异常）不能让开机启动/看护无限等
+getprop_bounded() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout -k 1 2 getprop "$1" 2>/dev/null
+	else
+		getprop "$1" 2>/dev/null
+	fi
+}
+proc_is_zombie() {
+	_st=""; IFS= read -r _st < "/proc/$1/stat" 2>/dev/null || return 1
+	_rest="${_st##*) }"
+	[ "${_rest%% *}" = "Z" ]
+}
+pid_gone() { [ ! -d "/proc/$1" ] || proc_is_zombie "$1"; }
 
 proc_starttime_of() {
 	_st=""; IFS= read -r _st < "/proc/$1/stat" 2>/dev/null || { echo ""; return; }
@@ -55,7 +69,7 @@ lock_owner_alive() {
 	_lpid="${1%%-*}"; _lstart=""
 	case "$1" in *-*) _lstart="${1#*-}" ;; esac
 	case "$_lpid" in ''|*[!0-9]*) return 1 ;; esac
-	[ -d "/proc/$_lpid" ] || return 1
+	pid_gone "$_lpid" && return 1
 	[ -z "$_lstart" ] && return 0
 	[ "$(proc_starttime_of "$_lpid")" = "$_lstart" ]
 }
@@ -87,7 +101,9 @@ is_our_pid() {
 	_bin="$2"
 	case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
 	[ -d "/proc/${_pid}" ] || return 1
+	proc_is_zombie "$_pid" && return 1
 	_exe="$(readlink "/proc/${_pid}/exe" 2>/dev/null)"
+	_exe="${_exe% (deleted)}"
 	[ "$_exe" = "$_bin" ] && return 0
 	cmdline_of "/proc/${_pid}/cmdline" || return 1
 	# shellcheck disable=SC2086
@@ -119,26 +135,43 @@ find_daemon() {
 }
 
 # 停日志/看护守护：pid 文件为 pid 或 pid-starttime，starttime
-# 不符（pid 复用）不杀；无 starttime 时回退 cmdline 含本路径才杀
+# 不符（pid 复用）不杀；无 starttime 时回退 cmdline 含本路径才杀。
+# TERM 后必须等它真退出（其 trap 会连带杀 sleep/拉起中的 service
+# 子进程），超时 KILL 复验身份；只发 TERM 不等，卸载/安装随后
+# 停守护时看护子进程可能把守护拉回来。看护自己拉起的 service
+# 调用本函数时不杀祖先看护（否则看护 trap 反杀正在停守护的
+# 本进程），看护在 service 返回后自查 disable/remove 退出。
 stop_trimmer() {
 	[ -f "$TRIM_PID_FILE" ] || return 0
 	_owner="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
 	_pid="${_owner%%-*}"
 	case "$_pid" in ''|*[!0-9]*) rm -f "$TRIM_PID_FILE"; return 0 ;; esac
-	if [ -d "/proc/${_pid}" ]; then
-		case "$_owner" in
-			*-*)
-				lock_owner_alive "$_owner" && kill "$_pid" 2>/dev/null
-				;;
-			*)
-				cmdline_of "/proc/${_pid}/cmdline"
-				case "$CMD_LINE" in
-					*"${MODDIR}/service.sh"*) kill "$_pid" 2>/dev/null ;;
-				esac
-				;;
-		esac
+	[ "$_pid" = "${APPOPT_KEEPER_PID:-}" ] && return 0
+	if pid_gone "$_pid"; then rm -f "$TRIM_PID_FILE"; return 0; fi
+	case "$_owner" in
+		*-*)
+			lock_owner_alive "$_owner" || { rm -f "$TRIM_PID_FILE"; return 0; }
+			;;
+		*)
+			cmdline_of "/proc/${_pid}/cmdline"
+			case "$CMD_LINE" in
+				*"${MODDIR}/service.sh"*) ;;
+				*) return 0 ;;
+			esac
+			_owner="${_pid}-$(proc_starttime_of "$_pid")"
+			;;
+	esac
+	kill "$_pid" 2>/dev/null
+	_i=0
+	while [ "$_i" -lt 15 ] && ! pid_gone "$_pid"; do sleep 0.2; _i=$((_i + 1)); done
+	if ! pid_gone "$_pid" && lock_owner_alive "$_owner"; then
+		kill -9 "$_pid" 2>/dev/null
+		_i=0
+		while [ "$_i" -lt 10 ] && ! pid_gone "$_pid"; do sleep 0.2; _i=$((_i + 1)); done
 	fi
-	rm -f "$TRIM_PID_FILE"
+	if pid_gone "$_pid"; then rm -f "$TRIM_PID_FILE"; return 0; fi
+	log_msg "看护进程未能退出 pid=${_pid}"
+	return 1
 }
 
 # 停守护：主进程 + eBPF 辅助进程，均经身份校验；先 TERM，超时再 KILL
@@ -167,19 +200,39 @@ stop_daemon() {
 	while [ "$_i" -lt 15 ]; do
 		_alive=""
 		for _pid in $_targets; do
-			[ -d "/proc/${_pid}" ] && _alive="${_alive} ${_pid}"
+			pid_gone "$_pid" || _alive="${_alive} ${_pid}"
 		done
 		[ -z "$_alive" ] && break
 		sleep 0.2
 		_i=$((_i + 1))
 	done
 	for _pid in $_targets; do
-		if [ -d "/proc/${_pid}" ] && { is_our_pid "$_pid" "$DAEMON_BIN" || is_our_pid "$_pid" "$EBPF_BIN"; }; then
+		if ! pid_gone "$_pid" && { is_our_pid "$_pid" "$DAEMON_BIN" || is_our_pid "$_pid" "$EBPF_BIN"; }; then
 			kill -9 "$_pid" 2>/dev/null
 		fi
 	done
-	rm -f "$PID_FILE"
+	# KILL 后验尸：D 状态/僵尸父进程未收时不能假报已停，随后又拉
+	# 新守护成双守护。仍活着如实返回失败（pid 文件保留供排查）。
+	_i=0
+	while [ "$_i" -lt 10 ]; do
+		_alive=""
+		for _pid in $_targets; do
+			if ! pid_gone "$_pid" && { is_our_pid "$_pid" "$DAEMON_BIN" || is_our_pid "$_pid" "$EBPF_BIN"; }; then
+				_alive="${_alive} ${_pid}"
+			fi
+		done
+		[ -z "$_alive" ] && break
+		sleep 0.2
+		_i=$((_i + 1))
+	done
 	stop_trimmer
+	_trim_rc=$?
+	if [ -n "$_alive" ]; then
+		log_msg "守护未能退出 pid=${_alive}"
+		return 1
+	fi
+	rm -f "$PID_FILE"
+	[ "$_trim_rc" = "0" ]
 }
 
 # 单实例锁：mkdir 原子创建；持有者已死或锁内无 pid 超时则夺锁（防残留死锁）
@@ -206,18 +259,27 @@ steal_lock() {
 }
 # 建锁后写 owner 并回读校验：夺锁竞态下 owner 文件可能被
 # 另一方改写，回读不符说明没真正持锁，必须重试不能进临界区
+LOCK_HELD=0
+MY_LOCK_OWNER=""
 lock_try_create() {
 	mkdir "$LOCK_DIR" 2>/dev/null || return 1
-	_my_owner="$$-$(proc_starttime_of $$)"
-	echo "$_my_owner" > "${LOCK_DIR}/pid" 2>/dev/null
-	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$_my_owner" ]
+	MY_LOCK_OWNER="$$-$(proc_starttime_of $$)"
+	if ! echo "$MY_LOCK_OWNER" > "${LOCK_DIR}/pid" 2>/dev/null; then
+		rmdir "$LOCK_DIR" 2>/dev/null
+		return 1
+	fi
+	if [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" != "$MY_LOCK_OWNER" ]; then
+		# owner 已被改写说明锁已被夺/重建，不能删别人的锁
+		return 1
+	fi
+	return 0
 }
 acquire_lock() {
-	# 细粒度等待：持有者正常只占锁约 1 秒（查守护+拉起），
-	# 最多等约 5 秒，不再 1 秒一轮干等 30 秒拖慢覆盖安装立即启动
+	# 细粒度等待：持有者正常占锁 1-3 秒，禁用停守护最长约 7 秒，
+	# 最多等约 12 秒；旧上限 5 秒会在合法停守护期间假报锁超时
 	_tries=0
 	while :; do
-		lock_try_create && return 0
+		if lock_try_create; then LOCK_HELD=1; return 0; fi
 		_owner="$(cat "${LOCK_DIR}/pid" 2>/dev/null)"
 		case "$_owner" in
 			''|*[!0-9-]*)
@@ -228,7 +290,7 @@ acquire_lock() {
 				;;
 		esac
 		_tries=$((_tries + 1))
-		if [ "$_tries" -ge 25 ]; then
+		if [ "$_tries" -ge 60 ]; then
 			log_msg "等待单实例锁超时（持有者 pid=${_owner}），放弃本次启动"
 			return 1
 		fi
@@ -237,17 +299,16 @@ acquire_lock() {
 }
 
 release_lock() {
-	# mv 搬走再验 owner，防校验与删除之间锁被夺重建时误删新锁
-	_trash="${LOCK_DIR}.rel.$$"
-	rm -rf "$_trash" 2>/dev/null
-	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 0
-	case "$(cat "${_trash}/pid" 2>/dev/null)" in
-		"$$"|"$$-"*) rm -rf "$_trash" 2>/dev/null ;;
-		*)
-			[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
-			rm -rf "$_trash" 2>/dev/null
-			;;
-	esac
+	# 只释放自己真持有的锁。旧版无条件 mv 搬走锁目录再验 owner：
+	# 未持锁就退出（等开机/禁用路径 trap）或重复释放时，会搬走
+	# 别人刚建的新锁，恢复失败即把原持有者锁弄丢致双持锁。
+	# 持锁期间 owner=自己且存活，无人能合法夺锁，验 owner 后
+	# 删 pid+rmdir 即可；rmdir 失败说明目录已被动过，留给夺锁逻辑。
+	[ "$LOCK_HELD" = "1" ] || return 0
+	LOCK_HELD=0
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$MY_LOCK_OWNER" ] || return 0
+	rm -f "${LOCK_DIR}/pid" 2>/dev/null
+	rmdir "$LOCK_DIR" 2>/dev/null
 }
 trap release_lock EXIT
 trap 'exit 130' INT
@@ -266,17 +327,7 @@ web_listen_state() {
 			[ "$(readlink "$_fd" 2>/dev/null)" = "socket:[${_ino}]" ] && { echo "ours"; return; }
 		done
 	done
-	# 异常路径才全表扫 fd 找占用者（正常路径只查守护自己）
-	for _ino in $_inodes; do
-		for _d in /proc/[0-9]*; do
-			for _fd in "${_d}/fd/"*; do
-				if [ "$(readlink "$_fd" 2>/dev/null)" = "socket:[${_ino}]" ]; then
-					echo "other:${_d#/proc/}"
-					return
-				fi
-			done
-		done
-	done
+	# 不全表扫 fd 找占用者：逐进程 readlink 部分机型极慢，安装/看护假死
 	echo "other:unknown"
 }
 
@@ -304,7 +355,13 @@ ensure_trimmer() {
 		fi
 	fi
 	(
-		trap - EXIT INT TERM
+		trap - EXIT
+		_child=""
+		_self_pid=""
+		# 被杀时连带杀当前子进程（sleep 或拉起中的 service.sh）：
+		# 只杀看护 shell 会留孤儿 service，卸载/覆盖安装停完守护后
+		# 它又把守护拉回来。wait 被信号打断后 trap 执行。
+		trap '[ -n "$_child" ] && kill "$_child" 2>/dev/null; [ -n "$_child" ] && wait "$_child" 2>/dev/null; exit 143' TERM INT
 		trap '' HUP
 		# 写自己真实 pid-starttime（子 shell $$ 是父 pid，从 stat 读）
 		_self=""; IFS= read -r _self < /proc/self/stat 2>/dev/null
@@ -324,7 +381,10 @@ ensure_trimmer() {
 		_web_bad=0
 		_web_cooldown=0
 		while :; do
-			sleep "$_chunk"
+			sleep "$_chunk" &
+			_child=$!
+			wait "$_child" 2>/dev/null
+			_child=""
 			{ [ -e "${MODDIR}/disable" ] || [ -e "${MODDIR}/remove" ]; } && break
 			_pid="$(cat "$PID_FILE" 2>/dev/null)"
 			if ! is_our_pid "$_pid" "$DAEMON_BIN"; then
@@ -339,7 +399,17 @@ ensure_trimmer() {
 				fi
 				_dead_fails=$((_dead_fails + 1))
 				log_msg "守护未运行，自动拉起（第 ${_dead_fails} 次）"
-				APPOPT_RELAUNCH=1 sh "${MODDIR}/service.sh" >> "$LOG_FILE" 2>&1
+				# 拉起限时 25 秒：service 卡住（锁/扫描）不能让看护
+				# 永久陪卡、日志截断与后续拉起全停。timeout 杀的是
+				# service shell，已 nohup 拉起的守护不受影响。
+				if command -v timeout >/dev/null 2>&1; then
+					APPOPT_KEEPER_PID="$_self_pid" APPOPT_RELAUNCH=1 timeout -k 2 25 sh "${MODDIR}/service.sh" >> "$LOG_FILE" 2>&1 &
+				else
+					APPOPT_KEEPER_PID="$_self_pid" APPOPT_RELAUNCH=1 sh "${MODDIR}/service.sh" >> "$LOG_FILE" 2>&1 &
+				fi
+				_child=$!
+				wait "$_child" 2>/dev/null
+				_child=""
 				_pid="$(cat "$PID_FILE" 2>/dev/null)"
 				if is_our_pid "$_pid" "$DAEMON_BIN"; then
 					log_msg "守护已自动拉起 pid=${_pid}"
@@ -374,7 +444,16 @@ ensure_trimmer() {
 					_web_bad=$((_web_bad + 1))
 					if [ "$_web_bad" -ge 3 ] && [ "$_web_cooldown" -le 0 ]; then
 						log_msg "守护运行中但 Web 端口 8889 无人监听，重启守护自愈"
-						is_our_pid "$_pid" "$DAEMON_BIN" && kill "$_pid" 2>/dev/null
+						if is_our_pid "$_pid" "$DAEMON_BIN"; then
+							kill "$_pid" 2>/dev/null
+							_wi=0
+							while [ "$_wi" -lt 10 ] && ! pid_gone "$_pid"; do sleep 0.2; _wi=$((_wi + 1)); done
+							# TERM 无效的挂死守护必须 KILL，否则冷却 600 秒
+							# 内无人再处理，Web 假死一直挂着
+							if ! pid_gone "$_pid" && is_our_pid "$_pid" "$DAEMON_BIN"; then
+								kill -9 "$_pid" 2>/dev/null
+							fi
+						fi
 						_web_bad=0
 						_web_cooldown=600
 						continue
@@ -410,15 +489,22 @@ ensure_trimmer() {
 				rm -f "$_tmp"
 			fi
 		done
+		case "$(cat "$TRIM_PID_FILE" 2>/dev/null)" in
+			"${_self_pid}-"*) rm -f "$TRIM_PID_FILE" ;;
+		esac
 	) >/dev/null 2>&1 &
 	_trim_pid="$!"
-	echo "${_trim_pid}-$(proc_starttime_of "$_trim_pid")" > "$TRIM_PID_FILE" 2>/dev/null
+	# 子看护可能已立即退出（禁用）：父进程再写 pid 文件会把已死/
+	# 已复用的 pid 写成看护身份，后续停看护可能误杀无关进程
+	pid_gone "$_trim_pid" || echo "${_trim_pid}-$(proc_starttime_of "$_trim_pid")" > "$TRIM_PID_FILE" 2>/dev/null
 }
 
 wait_sys_boot_completed() {
-	# 2 秒一查、最多约 30 秒：开机完成即走，不再 9 秒一睡干等
-	_i=15
-	until [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ] || [ "$_i" -le 0 ]; do
+	# 2 秒一查、最多约 120 秒：开机未完成就绑桌面/系统界面线程
+	# 会卡桌面/解锁延迟（小米真机），等 boot_completed 再启动；
+	# 超时仍启动（防 prop 异常守护永不起来）并记日志
+	_i=60
+	until [ "$(getprop_bounded sys.boot_completed)" = "1" ] || [ "$_i" -le 0 ]; do
 		_i=$((_i - 1))
 		sleep 2
 	done
@@ -426,29 +512,59 @@ wait_sys_boot_completed() {
 
 cd "$MODDIR" 2>/dev/null || exit 1
 
-# 禁用判定：disable/remove 时不启动，并停掉已运行的守护
+# 禁用判定：disable/remove 时不启动，并停掉已运行的守护。
+# 停守护也要持单实例锁：无锁停会与并发启动者竞态（刚拉起的
+# 新守护被停、或停完又被对方拉回）。锁拿不到也照停（禁用优先），
+# 但停不掉如实退出非零，不假报已停。
 if [ -e "${MODDIR}/disable" ] || [ -e "${MODDIR}/remove" ]; then
-	stop_daemon
-	log_msg "模块已禁用/待卸载，不启动守护"
-	exit 0
+	acquire_lock
+	if stop_daemon; then
+		log_msg "模块已禁用/待卸载，不启动守护"
+		exit 0
+	fi
+	log_msg "模块已禁用/待卸载，但守护/看护未能完全退出"
+	exit 1
 fi
 
 # APPOPT_RELAUNCH=1 为看护/WebUI 自动拉起：系统早已开机完成，
 # 不等开机、不清日志（保留守护死亡原因供排查）
-[ "${APPOPT_RELAUNCH:-}" = "1" ] || wait_sys_boot_completed
+if [ "${APPOPT_RELAUNCH:-}" != "1" ]; then
+	wait_sys_boot_completed
+	[ "$(getprop_bounded sys.boot_completed)" = "1" ] || log_msg "开机未完成已超时，仍启动守护"
+fi
 
 acquire_lock || exit 1
 
 # 锁内复查禁用（等待开机期间可能被禁用）
 if [ -e "${MODDIR}/disable" ] || [ -e "${MODDIR}/remove" ]; then
-	stop_daemon
-	log_msg "模块已禁用/待卸载，不启动守护"
-	exit 0
+	if stop_daemon; then
+		log_msg "模块已禁用/待卸载，不启动守护"
+		exit 0
+	fi
+	log_msg "模块已禁用/待卸载，但守护/看护未能完全退出"
+	exit 1
 fi
 
 # 已有自家守护在跑：认领 pid 文件，不重复启动
 _existing="$(find_daemon)"
 if [ -n "$_existing" ]; then
+	# 双守护残留时只认领一个、另一个继续抢绑核/8889：停掉多余的
+	# 自家守护与 eBPF（身份校验），只留认领的那个
+	for _d in /proc/[0-9]*; do
+		[ -d "$_d" ] || continue
+		_comm="$(cat "${_d}/comm" 2>/dev/null)"
+		case "$_comm" in
+			AppOpt) _bin="$DAEMON_BIN" ;;
+			AppOpt-ebpf) continue ;;
+			*) continue ;;
+		esac
+		_dup="${_d#/proc/}"
+		[ "$_dup" = "$_existing" ] && continue
+		if is_our_pid "$_dup" "$_bin"; then
+			log_msg "发现多余守护 pid=${_dup}，停掉只留 pid=${_existing}"
+			kill "$_dup" 2>/dev/null
+		fi
+	done
 	echo "$_existing" > "$PID_FILE" 2>/dev/null
 	ensure_trimmer
 	log_msg "守护已在运行 pid=${_existing}，跳过重复启动"
@@ -481,11 +597,12 @@ touch "$LOG_FILE" 2>/dev/null; chmod 600 "$LOG_FILE" 2>/dev/null
 nohup "$DAEMON_BIN" -w >> "$LOG_FILE" 2>&1 &
 _daemon_pid="$!"
 echo "$_daemon_pid" > "$PID_FILE" 2>/dev/null
+[ "$(cat "$PID_FILE" 2>/dev/null)" = "$_daemon_pid" ] || log_msg "pid 文件写入失败，看护将靠全表扫描认领守护"
 
 # 启动即退检测：0.2 秒一查、最多约 1 秒，活着就立刻返回不干等
 _i=0
 while [ "$_i" -lt 5 ]; do
-	if ! [ -d "/proc/${_daemon_pid}" ]; then
+	if pid_gone "$_daemon_pid"; then
 		log_msg "守护启动后立即退出 pid=${_daemon_pid}，详见上方日志"
 		rm -f "$PID_FILE"
 		exit 1

@@ -34,12 +34,18 @@ proc_starttime_of() {
 	for _f in $_rest; do _n=$((_n+1)); [ "$_n" = "20" ] && { echo "$_f"; return; }; done
 	echo ""
 }
+proc_is_zombie() {
+	_st=""; IFS= read -r _st < "/proc/$1/stat" 2>/dev/null || return 1
+	_rest="${_st##*) }"
+	[ "${_rest%% *}" = "Z" ]
+}
+pid_gone() { [ ! -d "/proc/$1" ] || proc_is_zombie "$1"; }
 lock_owner_alive() {
 	# $1=owner串 pid 或 pid-starttime；pid 复用（starttime 不符）视为已死
 	_lpid="${1%%-*}"; _lstart=""
 	case "$1" in *-*) _lstart="${1#*-}" ;; esac
 	case "$_lpid" in ''|*[!0-9]*) return 1 ;; esac
-	[ -d "/proc/$_lpid" ] || return 1
+	pid_gone "$_lpid" && return 1
 	[ -z "$_lstart" ] && return 0
 	[ "$(proc_starttime_of "$_lpid")" = "$_lstart" ]
 }
@@ -66,7 +72,9 @@ is_our_pid() {
 	_bin="$2"
 	case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
 	[ -d "/proc/${_pid}" ] || return 1
+	proc_is_zombie "$_pid" && return 1
 	_exe="$(readlink "/proc/${_pid}/exe" 2>/dev/null)"
+	_exe="${_exe% (deleted)}"
 	[ "$_exe" = "$_bin" ] && return 0
 	cmdline_of "/proc/${_pid}/cmdline" || return 1
 	# shellcheck disable=SC2086
@@ -111,16 +119,31 @@ stop_keeper() {
 	_owner="$(cat "$TRIM_PID_FILE" 2>/dev/null)"
 	_pid="${_owner%%-*}"
 	case "$_pid" in ''|*[!0-9]*) return 0 ;; esac
-	[ -d "/proc/${_pid}" ] || return 0
+	pid_gone "$_pid" && return 0
 	case "$_owner" in
-		*-*) lock_owner_alive "$_owner" && kill "$_pid" 2>/dev/null ;;
+		*-*)
+			lock_owner_alive "$_owner" || return 0
+			;;
 		*)
 			cmdline_of "/proc/${_pid}/cmdline"
 			case "$CMD_LINE" in
-				*"${MODDIR}/service.sh"*) kill "$_pid" 2>/dev/null ;;
+				*"${MODDIR}/service.sh"*) ;;
+				*) return 0 ;;
 			esac
+			_owner="${_pid}-$(proc_starttime_of "$_pid")"
 			;;
 	esac
+	kill "$_pid" 2>/dev/null
+	# 必须等看护真退出：只发 TERM 就停守护，看护拉起中的 service
+	# 子进程（旧版无 trap 连带杀）会在卸载后把守护拉回来
+	_i=0
+	while [ "$_i" -lt 15 ] && ! pid_gone "$_pid"; do sleep 0.2; _i=$((_i + 1)); done
+	if ! pid_gone "$_pid" && lock_owner_alive "$_owner"; then
+		kill -9 "$_pid" 2>/dev/null
+		_i=0
+		while [ "$_i" -lt 10 ] && ! pid_gone "$_pid"; do sleep 0.2; _i=$((_i + 1)); done
+	fi
+	pid_gone "$_pid"
 }
 
 stop_daemon() {
@@ -133,14 +156,14 @@ stop_daemon() {
 	while [ "$_i" -lt 5 ]; do
 		_alive=""
 		for _pid in $_targets; do
-			[ -d "/proc/${_pid}" ] && _alive="${_alive} ${_pid}"
+			pid_gone "$_pid" || _alive="${_alive} ${_pid}"
 		done
 		[ -z "$_alive" ] && break
 		sleep 1
 		_i=$((_i + 1))
 	done
 	for _pid in $_targets; do
-		if [ -d "/proc/${_pid}" ] && { is_our_pid "$_pid" "$DAEMON_BIN" || is_our_pid "$_pid" "$EBPF_BIN"; }; then
+		if ! pid_gone "$_pid" && { is_our_pid "$_pid" "$DAEMON_BIN" || is_our_pid "$_pid" "$EBPF_BIN"; }; then
 			kill -9 "$_pid" 2>/dev/null
 		fi
 	done
@@ -156,6 +179,8 @@ stop_daemon() {
 	done
 	# 看护已在停守护前先停，这里再兜底一次防拉起竞态
 	stop_keeper
+	_keeper_rc=$?
+	[ -z "$_alive" ] && [ "$_keeper_rc" = "0" ]
 }
 
 # 把一个 cpuset 组的 tasks 全部移回根组（先快照再逐个写，写失败忽略：
@@ -273,11 +298,22 @@ steal_lock() {
 }
 # 建锁后写 owner 并回读校验：夺锁竞态下 owner 文件可能被
 # 另一方改写，回读不符说明没真正持锁，必须重试不能进临界区
+MY_LOCK_OWNER=""
 lock_try_create() {
 	mkdir "$LOCK_DIR" 2>/dev/null || return 1
-	_my_owner="$$-$(proc_starttime_of $$)"
-	echo "$_my_owner" > "${LOCK_DIR}/pid" 2>/dev/null
-	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$_my_owner" ]
+	MY_LOCK_OWNER="$$-$(proc_starttime_of $$)"
+	if ! echo "$MY_LOCK_OWNER" > "${LOCK_DIR}/pid" 2>/dev/null; then
+		rmdir "$LOCK_DIR" 2>/dev/null
+		return 1
+	fi
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$MY_LOCK_OWNER" ]
+}
+release_lock() {
+	[ "${LOCK_HELD:-0}" = "1" ] || return 0
+	LOCK_HELD=0
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$MY_LOCK_OWNER" ] || return 0
+	rm -f "${LOCK_DIR}/pid" 2>/dev/null
+	rmdir "$LOCK_DIR" 2>/dev/null
 }
 acquire_lock() {
 	_tries=0
@@ -301,13 +337,23 @@ acquire_lock() {
 LOCK_HELD=0
 acquire_lock && LOCK_HELD=1
 
-stop_daemon
+_stop_ok=1
+stop_daemon || _stop_ok=0
 
 # 进程开关恢复：Joyose 组件 / irqbalance 服务 / oiface 交还系统
 # （control.sh restore 不受 disable/remove 拦截；脚本不存在则跳过）
+# 限时 45 秒：pm/dumpsys 卡住不能让卸载无限等（control 内部
+# 外部命令另有限时，超时杀 shell 后其子进程至多再跑数秒）
 if [ -f "${MODDIR}/Scripts/control.sh" ]; then
-	sh "${MODDIR}/Scripts/control.sh" restore
+	if command -v timeout >/dev/null 2>&1; then
+		timeout -k 2 45 sh "${MODDIR}/Scripts/control.sh" restore
+	else
+		sh "${MODDIR}/Scripts/control.sh" restore
+	fi
 fi
+# 二次清扫：锁没拿到/看护子进程竞态下，restore 期间可能有守护
+# 被拉回来；清理残留前再停一遍，否则模块删了守护还活着绑核
+stop_daemon || _stop_ok=0
 
 # 配置组与默认组都清（改过名时旧组可能仍有任务残留），同名只清一次
 _cfg_name="$(configured_cpuset_name)"
@@ -323,8 +369,15 @@ rm -f "$PID_FILE" "$TRIM_PID_FILE" \
 	"${MODDIR}/applist.conf.new" "${MODDIR}/gamelist.prop.new" \
 	"${MODDIR}/.volkey.tmp."* \
 	"${MODDIR}"/*.bak 2>/dev/null
-# 只删自己持有的锁，不删并发启动者的锁
-[ "$LOCK_HELD" = "1" ] && rm -rf "$LOCK_DIR" 2>/dev/null
-rm -rf "${MODDIR}/runtime/.control.lock" 2>/dev/null
+# 只释放自己持有的锁，不删并发启动者的锁
+release_lock
+# control 锁只清残留（owner 已死）：无条件 rm -rf 会删掉并发
+# control 的锁，致两条开关命令并发改 pm/服务
+_cl="${MODDIR}/runtime/.control.lock"
+if [ -d "$_cl" ]; then
+	_cowner="$(cat "${_cl}/pid" 2>/dev/null)"
+	lock_owner_alive "$_cowner" || rm -rf "$_cl" 2>/dev/null
+fi
 
-exit 0
+# 守护/看护没停干净如实非零，不假报卸载清理完成
+[ "$_stop_ok" = "1" ]
