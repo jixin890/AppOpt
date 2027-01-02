@@ -82,9 +82,6 @@ lock_owner_alive() {
 	[ -z "$_lstart" ] && return 0
 	[ "$(proc_starttime_of "$_lpid")" = "$_lstart" ]
 }
-lock_write_owner() {
-	echo "$$-$(proc_starttime_of $$)" > "${LOCK_DIR}/pid" 2>/dev/null
-}
 
 
 err() {
@@ -130,40 +127,77 @@ soc_group() {
 }
 
 # ---------- 单实例锁（串行化 pm/rmmod/服务启停等写操作） ----------
+# 夺残留锁：mv 原子搬走（多等待者只有一个成功），旧版 rm -rf
+# 竞态下会删掉别人刚建的新锁致双持锁。搬走后复查 owner，
+# 若此刻活着（夺到了新锁）尽量放回并放弃夺锁。
+steal_lock() {
+	_trash="${LOCK_DIR}.steal.$$"
+	rm -rf "$_trash" 2>/dev/null
+	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 1
+	_towner="$(cat "${_trash}/pid" 2>/dev/null)"
+	case "$_towner" in
+		''|*[!0-9-]*) ;;
+		*)
+			if lock_owner_alive "$_towner"; then
+				[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
+				rm -rf "$_trash" 2>/dev/null
+				return 1
+			fi
+			;;
+	esac
+	rm -rf "$_trash" 2>/dev/null
+	return 0
+}
+# 建锁后写 owner 并回读校验：夺锁竞态下 owner 文件可能被
+# 另一方改写，回读不符说明没真正持锁，必须重试不能进临界区
+lock_try_create() {
+	mkdir "$LOCK_DIR" 2>/dev/null || return 1
+	_my_owner="$$-$(proc_starttime_of $$)"
+	echo "$_my_owner" > "${LOCK_DIR}/pid" 2>/dev/null
+	[ "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" = "$_my_owner" ]
+}
 acquire_lock() {
 	_tries=0
-	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+	while :; do
+		lock_try_create && return 0
 		_owner="$(cat "${LOCK_DIR}/pid" 2>/dev/null)"
 		case "$_owner" in
 			''|*[!0-9-]*)
-				if [ "$_tries" -ge 5 ]; then
-					rm -rf "$LOCK_DIR"
-					continue
-				fi
+				[ "$_tries" -ge 5 ] && steal_lock
 				;;
 			*)
-				if ! lock_owner_alive "$_owner"; then
-					rm -rf "$LOCK_DIR"
-					continue
-				fi
+				lock_owner_alive "$_owner" || steal_lock
 				;;
 		esac
 		_tries=$((_tries + 1))
 		[ "$_tries" -ge 60 ] && return 1
 		sleep 1
 	done
-	lock_write_owner
-	return 0
 }
 release_lock() {
-	case "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" in
-		"$$"|"$$-"*) rm -rf "$LOCK_DIR" ;;
+	# mv 搬走再验 owner，防校验与删除之间锁被夺重建时误删新锁
+	_trash="${LOCK_DIR}.rel.$$"
+	rm -rf "$_trash" 2>/dev/null
+	mv "$LOCK_DIR" "$_trash" 2>/dev/null || return 0
+	case "$(cat "${_trash}/pid" 2>/dev/null)" in
+		"$$"|"$$-"*) rm -rf "$_trash" 2>/dev/null ;;
+		*)
+			[ -d "$LOCK_DIR" ] || mv "$_trash" "$LOCK_DIR" 2>/dev/null
+			rm -rf "$_trash" 2>/dev/null
+			;;
 	esac
 }
 LOCK_HELD=0
 lock_or_err() {
-	# $1=feature
+	# $1=feature $2=check_blocked 时锁后复查禁用（等锁期间模块
+	# 可能被禁用/待卸载，锁前检查挡不住；restore 不传此参）
 	if acquire_lock; then
+		if [ "$2" = "check_blocked" ] && module_blocked; then
+			release_lock
+			LOCK_HELD=0
+			err blocked "$1" "module_disabled_or_remove"
+			return 1
+		fi
 		LOCK_HELD=1
 		trap release_lock EXIT
 		trap 'exit 130' INT
@@ -439,9 +473,21 @@ irq_pin_ecore() {
 	_e="$(ecore_list)"
 	case "$_e" in ''|*[!0-9,-]*) _e="0" ;; esac
 	_ok=0; _skip=0
-	# 记录原亲和性供 off 恢复（已有记录不覆盖）
+	# 记录原亲和性供 off 恢复（同开机周期已有记录不覆盖；
+	# 跨开机旧记录作废重记：重启后亲和性已回系统默认，
+	# 旧值可能已不是当前默认，拿它恢复会写错）
 	_orig="${MODDIR}/runtime/irq_orig"
-	[ -f "$_orig" ] || : > "$_orig" 2>/dev/null
+	_boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+	if [ -f "$_orig" ] && [ -n "$_boot_id" ]; then
+		_orig_boot="$(sed -n 's/^#boot=//p' "$_orig" 2>/dev/null | head -n 1)"
+		if [ -n "$_orig_boot" ] && [ "$_orig_boot" != "$_boot_id" ]; then
+			rm -f "$_orig" 2>/dev/null
+		fi
+	fi
+	if [ ! -f "$_orig" ]; then
+		: > "$_orig" 2>/dev/null
+		[ -n "$_boot_id" ] && echo "#boot=${_boot_id}" >> "$_orig" 2>/dev/null
+	fi
 	for _d in "${IRQ_ROOT}"/[0-9]*; do
 		[ -d "$_d" ] || continue
 		_n="${_d##*/}"
@@ -506,11 +552,13 @@ irqbalance_set() {
 	fi
 	_pin="$(irq_pin_ecore)"
 	case "$_pin" in
-		pinned=0\ skipped=[1-9]*)
-			err failed irqbalance "pin_all_failed ${_pin}"; return 1 ;;
-		*skipped=[1-9]*)
-			log_msg "irqbalance on partial ${_pin}"
-			err failed irqbalance "pin_partial ${_pin}"; return 1 ;;
+		pinned=0\ skipped=[1-9]*|*skipped=[1-9]*)
+			# 回滚：解除已 pin 的中断并重启服务，不留半状态
+			# （服务停了+中断半 pin，关开关也恢复不干净）
+			log_msg "irqbalance on pin failed, rollback ${_pin}"
+			irq_unpin
+			irq_svc_ctl start "$_svc"
+			err failed irqbalance "pin_failed_rolled_back ${_pin}"; return 1 ;;
 	esac
 	log_msg "irqbalance on stop ${_svc} ${_pin}"
 	printf 'irqbalance supported=1 soc=%s guard=on svc=%s state=stopped %s\n' \
@@ -549,7 +597,10 @@ ksud_set() {
 	fi
 	if [ "$(ksud_mod_state oplus_secure_guard_new)" = "absent" ] && \
 	   [ "$(ksud_mod_state oplus_secure_common)" = "absent" ]; then
-		err unsupported ksud "module_absent"; return 1
+		# 幂等：模块已不在（已卸载过/本机无此模块）即目标状态，
+		# 重复开/开机 apply 不再报错假失败
+		log_msg "ksud on already absent (idempotent)"
+		ksud_status; return 0
 	fi
 	_fail=0
 	for _m in oplus_secure_guard_new oplus_secure_common; do
@@ -733,7 +784,7 @@ case "$cmd" in
 				if module_blocked; then
 					err blocked "$cmd" "module_disabled_or_remove"; exit 1
 				fi
-				lock_or_err "$cmd" || exit 1
+				lock_or_err "$cmd" check_blocked || exit 1
 				"${cmd}_set" "$1"
 				exit $?
 				;;
@@ -744,7 +795,7 @@ case "$cmd" in
 		if module_blocked; then
 			err blocked cloudclean "module_disabled_or_remove"; exit 1
 		fi
-		lock_or_err cloudclean || exit 1
+		lock_or_err cloudclean check_blocked || exit 1
 		if [ "$cmd" = "cloudclean" ]; then
 			cloudclean_cmd "$@"
 		else
