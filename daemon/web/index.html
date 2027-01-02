@@ -327,6 +327,7 @@ html[data-connected="0"] #page-home button,html[data-connected="0"] #page-rules 
             <li>删除日常降核整套：后台不再降 e/p、回前台不再等恢复，规则 mask 恒定，打开应用不再被钳核</li>
             <li>cpuset 照原版路径：基组改回原版 /dev/cpuset/AppOpt/掩码（不再走 system-control-apps），探针/限频/亲和性逃逸保留</li>
             <li>修守护未运行（进程页开关报 8889 无响应）：守护死了看护自动拉起（退避防崩溃循环）、Web 端口绑定失败周期重试不再永久无 Web、WebUI 开关无响应先自动拉起守护再重试；v253 未发布，本版为 v254</li>
+            <li>全模块审计修复：守护单实例锁防双守护、配置损坏不再退出（空配置启动+修复后热重载）、绑核失败保留旧 mask 周期重试不假报、外部改 affinity/nice 周期纠正、tid 复用身份校验不误改新线程、eBPF 漏事件周期重扫兜底、功能开关管道超时不堵死、API 参数类型严格校验、Web 请求体慢滴防护、脚本锁夺锁竞态修复、看护查 8889 归属（守护活着 Web 没监听自动重启自愈）、安装二进制原子替换、action 重启停全部守护、control 锁后复查禁用、防杀 ksud 幂等、irqbalance pin 失败回滚+开机延迟复查、卸载 cpuset 组名白名单；proc 模式假绑核修复（扫描真下发 affinity）</li>
             <li>仅 arm64 / x86_64；待真机验证</li>
           </ul>
         </div>
